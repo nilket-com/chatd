@@ -1004,9 +1004,10 @@ impl Store {
 		Ok(out)
 	}
 
-	/// Whether a push may go to `ep` now: in this binding's generation, none started within
-	/// `min_interval_ms`, and no submitted, started or uncertain push of a still-unacknowledged
-	/// message within `inflight_ms`. An old session's attempts cannot throttle a new binding.
+	/// Whether a push may go to `ep` now: in this binding's generation, the latest push did not start
+	/// within `min_interval_ms` or its message is acknowledged, and no submitted, started or uncertain
+	/// push of a still-unacknowledged message started within `inflight_ms`. An old session's attempts
+	/// cannot throttle a new binding.
 	/// `handled_since` is when the recipient's newest completed turn STARTED, if its session log shows
 	/// one: a push submitted before then was taken up by a turn that has finished, so it no longer holds
 	/// the in-flight window even if that turn did not acknowledge it. Without this, one unacknowledged
@@ -1032,16 +1033,21 @@ impl Store {
 		inflight_ms: i64,
 		handled_since: Option<i64>,
 	) -> Result<Option<PushHold>> {
-		let last: Option<(i64, String, i64)> = self
+		// The interval spaces pushes to a recipient that has not taken up the last one; once that
+		// message is acknowledged it holds nothing.
+		let last: Option<(i64, String, i64, bool)> = self
 			.conn
 			.query_row(
-				"SELECT id,message_id,started_at_ms FROM attempts WHERE endpoint=?1 AND generation=?2 AND state <> 'failed'
-             ORDER BY started_at_ms DESC,id DESC LIMIT 1",
+				"SELECT t.id,t.message_id,t.started_at_ms,
+                    EXISTS (SELECT 1 FROM acks a WHERE a.reader=m.recipient AND a.message_id=m.id)
+             FROM attempts t JOIN messages m ON m.id=t.message_id
+             WHERE t.endpoint=?1 AND t.generation=?2 AND t.state <> 'failed'
+             ORDER BY t.started_at_ms DESC,t.id DESC LIMIT 1",
 				params![ep.name, ep.generation],
-				|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+				|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
 			)
 			.optional()?;
-		if let Some((attempt, message_id, started_at_ms)) = last
+		if let Some((attempt, message_id, started_at_ms, false)) = last
 			&& now - started_at_ms < min_interval_ms
 		{
 			return Ok(Some(PushHold::MinimumInterval {
@@ -1659,10 +1665,84 @@ mod tests {
 			assert!(!s.push_allowed(&fresh, now, 300_000, 0, None).unwrap(), "new minimum interval still applies");
 			assert!(!s.push_allowed(&fresh, now, 0, 3_600_000, None).unwrap(), "new in-flight window still applies");
 			s.ack("codex", &[new_id]).unwrap();
-			assert!(s.push_allowed(&fresh, now, 0, 3_600_000, None).unwrap(), "new ack releases only its in-flight hold");
-			assert!(!s.push_allowed(&fresh, now, 300_000, 0, None).unwrap(), "ack does not bypass the minimum interval");
+			assert!(s.push_allowed(&fresh, now, 0, 3_600_000, None).unwrap(), "new ack releases its in-flight hold");
+			assert!(s.push_allowed(&fresh, now, 300_000, 0, None).unwrap(), "and its minimum interval");
 			assert_eq!(s.attempts_for(&id).unwrap().len(), 1);
 			let _ = std::fs::remove_dir_all(dir);
 		}
+	}
+
+	/// Pushes `key` as the endpoint's next attempt and returns its message id and attempt start.
+	fn push(s: &mut Store, key: &str, state: &str) -> (String, i64) {
+		let id = send(s, key);
+		let selected = s.due_deliveries(now_ms(), &|_| Kind::ALL.to_vec()).unwrap().into_iter().find(|d| d.message.id == id).unwrap();
+		let attempt = s.begin_attempt(&selected).unwrap().unwrap();
+		if state != "started" {
+			s.finish_attempt(attempt, state, (state == "submitted").then_some(0), None, &[], &[]).unwrap();
+		}
+		let started = s.attempts_for(&id).unwrap()[0].started_at_ms;
+		(id, started)
+	}
+
+	#[test]
+	fn the_minimum_interval_holds_only_while_the_latest_pushed_message_is_unacknowledged() {
+		for state in ["started", "submitted", "uncertain"] {
+			let (mut s, dir) = store();
+			let ep = s.endpoint_bind("codex", "session", "/bin/true", BindMode::Replace).unwrap().endpoint;
+			let (first, started) = push(&mut s, "first", state);
+			let now = now_ms();
+			let hold = s.push_hold(&ep, now, 300_000, 0, None).unwrap();
+			assert!(matches!(&hold, Some(PushHold::MinimumInterval { message_id, .. }) if *message_id == first), "{state}: {hold:?}");
+			assert!(
+				matches!(s.push_hold(&ep, now, 300_000, 3_600_000, None).unwrap(), Some(PushHold::MinimumInterval { .. })),
+				"{state}: the interval keeps precedence over the in-flight window"
+			);
+			assert!(
+				!s.push_allowed(&ep, now, 300_000, 0, Some(started + 1)).unwrap(),
+				"{state}: completed-turn evidence does not release the interval"
+			);
+			assert!(s.push_allowed(&ep, started + 300_000, 300_000, 0, None).unwrap(), "{state}: the interval elapses");
+			s.ack("codex", std::slice::from_ref(&first)).unwrap();
+			assert_eq!(s.push_hold(&ep, now, 300_000, 3_600_000, None).unwrap(), None, "{state}: the ack releases both rules");
+			let next = send(&mut s, "next");
+			let due = s.due_deliveries(now_ms(), &|_| Kind::ALL.to_vec()).unwrap();
+			assert_eq!(due.iter().map(|d| d.message.id.as_str()).collect::<Vec<_>>(), [next.as_str()]);
+			assert!(s.push_allowed(&ep, now_ms(), 300_000, 3_600_000, None).unwrap(), "{state}: the next message is eligible at once");
+			let _ = std::fs::remove_dir_all(dir);
+		}
+	}
+
+	#[test]
+	fn only_the_latest_push_decides_the_minimum_interval() {
+		let (mut s, dir) = store();
+		let ep = s.endpoint_bind("codex", "session", "/bin/true", BindMode::Replace).unwrap().endpoint;
+		let (first, _) = push(&mut s, "first", "submitted");
+		s.ack("codex", std::slice::from_ref(&first)).unwrap();
+		let (second, _) = push(&mut s, "second", "submitted");
+		let hold = s.push_hold(&ep, now_ms(), 300_000, 0, None).unwrap();
+		assert!(matches!(&hold, Some(PushHold::MinimumInterval { message_id, .. }) if *message_id == second), "{hold:?}");
+		s.ack("codex", std::slice::from_ref(&second)).unwrap();
+		assert_eq!(s.push_hold(&ep, now_ms(), 300_000, 0, None).unwrap(), None);
+		// A failed latest push is skipped as before: the previous (acknowledged) push decides.
+		push(&mut s, "third", "failed");
+		assert_eq!(s.push_hold(&ep, now_ms(), 300_000, 0, None).unwrap(), None);
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn an_unacknowledged_push_under_an_old_generation_does_not_hold_the_interval_of_a_new_one() {
+		let (mut s, dir) = store();
+		let old = s.endpoint_bind("codex", "old", "/bin/true", BindMode::Replace).unwrap().endpoint;
+		let (stale, _) = push(&mut s, "stale", "submitted");
+		assert!(!s.push_allowed(&old, now_ms(), 300_000, 0, None).unwrap());
+		let fresh = s.endpoint_bind("codex", "new", "/bin/true", BindMode::Replace).unwrap().endpoint;
+		assert!(s.push_allowed(&fresh, now_ms(), 300_000, 0, None).unwrap(), "the old push is fenced");
+		let (current, _) = push(&mut s, "current", "submitted");
+		let hold = s.push_hold(&fresh, now_ms(), 300_000, 0, None).unwrap();
+		assert!(matches!(&hold, Some(PushHold::MinimumInterval { message_id, .. }) if *message_id == current), "{hold:?}");
+		s.ack("codex", std::slice::from_ref(&current)).unwrap();
+		assert!(s.push_allowed(&fresh, now_ms(), 300_000, 0, None).unwrap(), "the new binding's ack releases it");
+		assert!(s.unacknowledged_page("codex", None, 0, 10).unwrap().iter().any(|m| m.id == stale), "the old message stays unread");
+		let _ = std::fs::remove_dir_all(dir);
 	}
 }

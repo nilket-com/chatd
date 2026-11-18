@@ -1,6 +1,6 @@
 # ADR 0015: The minimum interval holds only unacknowledged pushes
 
-Status: Proposed
+Status: Accepted
 
 Implementation plan: ../impl/0015_minimum_interval_holds_only_unacknowledged_pushes.md.
 Scope: the minimum-interval rule in `Store::push_hold`, shared by the adapter and send receipts

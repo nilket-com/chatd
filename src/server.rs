@@ -46,9 +46,10 @@ pub struct Config {
 	/// Backoff after the 1st, 2nd, ... failed submission of one message.
 	#[serde(default = "default_retry_backoff_ms")]
 	pub retry_backoff_ms: Vec<u64>,
-	/// Minimum time between two pushes to one endpoint. Each push is a model turn for the agent, so
-	/// this is a safety ceiling on the wake rate whatever the senders do; messages arriving meanwhile
-	/// ride in the next push's digest. Routine notices should be non-waking kinds, not rely on it.
+	/// Minimum time between two pushes to one endpoint while the message of the latest push is
+	/// unacknowledged, so a recipient that has not taken up a push is not handed another turn at once;
+	/// messages arriving meanwhile ride in the next push's digest. An acknowledgement ends it, so it is
+	/// not a ceiling on the wake rate: routine notices should be non-waking kinds.
 	#[serde(default = "default_push_min_interval_ms")]
 	pub push_min_interval_ms: u64,
 	/// While a submitted push is unacknowledged, no further push goes to that endpoint for this long,
@@ -606,8 +607,8 @@ fn receipt_delivery(shared: &Shared, store: &Store, sender: &str, id: &str, dupl
 				} else {
 					let target = if fresh { format!("push to {recipient}") } else { format!("current endpoint {recipient}") };
 					match throttle_candidate {
-                        Some(PushHold::MinimumInterval { attempt, started_at_ms, until_ms, .. }) => facts.push(format!(
-                            "{target} held by the minimum interval for about {} more (attempt {attempt} started {} ago)",
+                        Some(PushHold::MinimumInterval { attempt, message_id, started_at_ms, until_ms }) => facts.push(format!(
+                            "{target} held by the minimum interval for about {} more (attempt {attempt} started {} ago); {message_id} still unacknowledged, ack releases it",
                             receipt_duration(until_ms.saturating_sub(observed_at_ms)),
                             receipt_duration(observed_at_ms.saturating_sub(*started_at_ms)))),
                         Some(PushHold::InFlight { attempt, message_id, state, started_at_ms, until_ms }) => facts.push(format!(
@@ -1392,6 +1393,29 @@ mod receipt_delivery_tests {
 			observation(f.send("new-binding", Kind::Request, None)).policy,
 			DeliveryPolicy::Push { throttle_candidate: None, generation: 2, .. }
 		));
+	}
+
+	#[test]
+	fn receipt_minimum_interval_names_the_unacknowledged_push_and_an_ack_clears_it() {
+		let f = Fixture::new("");
+		let ep = f.endpoint();
+		let first = f.send("first", Kind::Request, None);
+		f.start_attempt(&first.id);
+		let d = observation(f.send("held", Kind::Request, None));
+		assert!(d.text.starts_with("push to codex held by the minimum interval"), "{}", d.text);
+		assert!(d.text.contains(&format!("{} still unacknowledged, ack releases it", first.id)), "{}", d.text);
+		let DeliveryPolicy::Push { throttle_candidate, .. } = d.policy else { panic!() };
+		assert!(matches!(&throttle_candidate, Some(PushHold::MinimumInterval { message_id, .. }) if *message_id == first.id));
+		assert_eq!(throttle_candidate, f.shared.store.lock().unwrap().push_hold(&ep, d.observed_at_ms, 1000, 60000, None).unwrap());
+		f.shared.store.lock().unwrap().ack("codex", std::slice::from_ref(&first.id)).unwrap();
+		let d = observation(f.send("after-ack", Kind::Request, None));
+		assert!(d.text.starts_with("push to codex eligible by kind; submission not confirmed"), "{}", d.text);
+		assert!(!d.text.contains("minimum interval"));
+		let DeliveryPolicy::Push { throttle_candidate, .. } = d.policy else { panic!() };
+		assert_eq!(throttle_candidate, None);
+		let s = f.shared.store.lock().unwrap();
+		assert_eq!(s.push_hold(&ep, d.observed_at_ms, 1000, 60000, None).unwrap(), None);
+		assert!(s.push_allowed(&ep, d.observed_at_ms, 1000, 60000, None).unwrap());
 	}
 
 	#[test]

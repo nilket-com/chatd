@@ -1,6 +1,6 @@
 # Implementation plan 0015: The minimum interval holds only unacknowledged pushes
 
-Status: Proposed
+Status: Implemented
 
 Paired ADR: ../adr/0015_minimum_interval_holds_only_unacknowledged_pushes.md.
 
@@ -24,3 +24,20 @@ Paired ADR: ../adr/0015_minimum_interval_holds_only_unacknowledged_pushes.md.
    (eligible by kind, no candidate), each equal to `push_hold` for the same inputs.
 6. Mutation check: restore the old rule locally and confirm a new test fails; then the whole crate's
    `cargo test` (format and history checks included) and Clippy with warnings denied.
+
+## Results
+
+`push_hold` selects the latest non-failed attempt of the generation as before, joined to its
+message, with an `EXISTS` over `acks` for that message's recipient; a `MinimumInterval` candidate
+is returned only when it is false. The in-flight query is untouched. The receipt statement adds
+"ID still unacknowledged, ack releases it"; the JSON candidate is unchanged.
+
+Three new store tests (each of started, submitted and uncertain held by the interval with
+precedence over the in-flight window, not released by completed-turn evidence, released by the
+interval elapsing and by an acknowledgement, after which the next message is due and allowed; only
+the latest push decides and a failed latest push is skipped; an old generation's unacknowledged push
+is fenced while the new binding's own push holds until acknowledged) and one receipt test (text and
+candidate equal to `push_hold` before and after the acknowledgement). The rebind test's assertion
+that an acknowledgement does not bypass the interval now asserts that it does. Restoring the old
+rule fails all four new tests and the updated rebind test. `cargo test` (format and history checks
+included) and `cargo clippy --all-targets -- -D warnings` pass.

@@ -243,7 +243,7 @@ Policy is an observation, not a delivery promise. For example:
 | --- | --- |
 | New waking message | push to codex eligible by kind; submission not confirmed |
 | Non-waking info | codex wakes on request: info does not wake it by kind; normally carried by its next waking push (override: `chatctl redeliver ID`, still throttled) |
-| Minimum interval | push to codex held by the minimum interval for about 4m58s more (attempt 12 started 2s ago) |
+| Minimum interval | push to codex held by the minimum interval for about 4m58s more (attempt 12 started 2s ago); ID still unacknowledged, ack releases it |
 | In-flight candidate | push to codex possibly held: ID (attempt 12, submitted) started 3m ago, still unacknowledged; window ends in 57m; may already be released by a completed turn |
 | Pull | pull inbox; watcher attached for this conversation (or no watcher for this conversation) |
 | Duplicate with no evidence | already stored; no submission or receipt evidence recorded; current kind policy follows |
@@ -254,7 +254,9 @@ Policy is an observation, not a delivery promise. For example:
 
 Push policy includes `generation`, `wake_kinds`, `is_wake_kind`, `throttle_candidate` and
 `completion_checked: false`. A throttle candidate uses **attempt start time**, even when the attempt
-is still started or uncertain; it does not prove submission. Minimum interval takes precedence.
+is still started or uncertain; it does not prove submission. Minimum interval takes precedence,
+but holds only while the message of the latest push is unacknowledged; once its recipient
+acknowledges it, the next waking message is eligible at once unless an in-flight hold remains.
 The adapter may already have released an in-flight hold using completed-turn evidence that the
 receipt does not inspect. An acknowledgement can also release that hold; another attempt can extend
 it. Window endpoints are not promised release times. Pull policy's `matching_watcher` counts only
@@ -357,7 +359,11 @@ participant is not handed a new turn while it is still working. A push held back
 released early once the session's log shows a turn that STARTED after the push and has COMPLETED:
 that turn took the push up, whether or not it acknowledged the message. A turn end alone is not
 enough, since it may belong to a turn that was already running when the push was queued. The
-minimum interval still applies, and nothing is acknowledged or replayed by the release.
+minimum interval (`push_min_interval_ms`, default 5 minutes) still applies while the latest push is
+unacknowledged, and nothing is acknowledged or replayed by the release. An acknowledgement of the
+latest push ends its minimum interval and its in-flight hold, so a participant that acknowledges
+what it takes up is pushed the next waking message at once (unless an earlier push in the window is
+still unacknowledged).
 
 To stop pushing to a participant (its session ended, or it should pull instead), remove the endpoint:
 
