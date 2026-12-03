@@ -243,7 +243,7 @@ Policy is an observation, not a delivery promise. For example:
 | --- | --- |
 | New waking message | push to codex eligible by kind; submission not confirmed |
 | Non-waking info | codex wakes on request: info does not wake it by kind; normally carried by its next waking push (override: `chatctl redeliver ID`, still throttled) |
-| Minimum interval | push to codex held by the minimum interval for about 4m58s more (attempt 12 started 2s ago); ID still unacknowledged, ack releases it |
+| Minimum interval | push to codex held by the minimum interval for about 8s more (attempt 12 started 2s ago); ID still unacknowledged, ack releases it; may already be released by a completed turn |
 | In-flight candidate | push to codex possibly held: ID (attempt 12, submitted) started 3m ago, still unacknowledged; window ends in 57m; may already be released by a completed turn |
 | Pull | pull inbox; watcher attached for this conversation (or no watcher for this conversation) |
 | Duplicate with no evidence | already stored; no submission or receipt evidence recorded; current kind policy follows |
@@ -255,10 +255,10 @@ Policy is an observation, not a delivery promise. For example:
 Push policy includes `generation`, `wake_kinds`, `is_wake_kind`, `throttle_candidate` and
 `completion_checked: false`. A throttle candidate uses **attempt start time**, even when the attempt
 is still started or uncertain; it does not prove submission. Minimum interval takes precedence,
-but holds only while the message of the latest push is unacknowledged; once its recipient
-acknowledges it, the next waking message is eligible at once unless an in-flight hold remains.
-The adapter may already have released an in-flight hold using completed-turn evidence that the
-receipt does not inspect. An acknowledgement can also release that hold; another attempt can extend
+but holds only while the message of the latest push is unacknowledged and not taken up by a
+completed turn; once its recipient acknowledges it (or finishes a turn that started after it), the
+next waking message is eligible at once unless an in-flight hold remains. The adapter may already
+have released either hold using completed-turn evidence that the receipt does not inspect. An acknowledgement can also release that hold; another attempt can extend
 it. Window endpoints are not promised release times. Pull policy's `matching_watcher` counts only
 watchers covering this conversation, including all-conversation watchers. It does not reveal their
 client-side kind filters or prove acceptance by an agent.
@@ -358,12 +358,11 @@ An unacknowledged push normally holds the next one back for the unacknowledged-p
 participant is not handed a new turn while it is still working. A push held back this way is
 released early once the session's log shows a turn that STARTED after the push and has COMPLETED:
 that turn took the push up, whether or not it acknowledged the message. A turn end alone is not
-enough, since it may belong to a turn that was already running when the push was queued. The
-minimum interval (`push_min_interval_ms`, default 5 minutes) still applies while the latest push is
-unacknowledged, and nothing is acknowledged or replayed by the release. An acknowledgement of the
-latest push ends its minimum interval and its in-flight hold, so a participant that acknowledges
-what it takes up is pushed the next waking message at once (unless an earlier push in the window is
-still unacknowledged).
+enough, since it may belong to a turn that was already running when the push was queued. Completed-turn evidence releases both the in-flight window and the minimum interval
+(`push_min_interval_ms`, default 10 seconds), and nothing is acknowledged or replayed by the
+release. An acknowledgement of the latest push also ends both holds, so a participant that
+acknowledges or completes a turn is pushed the next waking message at once (unless an earlier push
+in the window is still unacknowledged).
 
 To stop pushing to a participant (its session ended, or it should pull instead), remove the endpoint:
 
@@ -430,6 +429,32 @@ wake_kinds = ["request"]   # the default; ["all"] (or every kind listed) pushes 
 The tokens are `request`, `info`, `progress`, `final` and `all`; anything else stops the daemon at
 start. Pull participants are not affected by this push policy: the daemon streams every message
 to a watcher. `wait --wake-on` can filter when the CLI prints a batch (see below).
+
+
+### Per-sender send rate limit
+
+Every new `send` or `reply` (all four message kinds equally) is gated by two coupled per-sender
+token buckets checked before the message is stored: `send_rate_per_min` (default `8`) and
+`send_rate_per_hour` (default `32`). Setting either to `0` disables that bucket. Overrides may be
+set per participant under `[participant.<name>]`:
+
+```toml
+send_rate_per_min = 8
+send_rate_per_hour = 32
+
+[participant.sluice]
+send_rate_per_min = 0
+send_rate_per_hour = 0
+```
+
+Validation errors, identical idempotent retries and key conflicts bypass the limiter. When either
+enabled bucket is below 1 token, neither bucket is debited, nothing is stored, no idempotency key is
+consumed, and the daemon returns `ErrorCode::RateLimited` with the binding bucket and retry wait;
+`chatctl` exits with status 8 and never retries automatically. Retrying with the same key succeeds
+once tokens refill. Runtime refill uses a monotonic clock, seeded on daemon startup from the last
+hour of accepted sends in SQLite. Rejection logging is damped to one warning per exhausted episode
+plus one notice summarizing suppressed rejections on the sender's next admission. `SYSTEM_SENDER`
+(`chatd`) and non-send operations (`ack`, `receive`, `take`, `status`, `watch`) are exempt.
 
 ## Add participants without a restart
 
@@ -539,7 +564,8 @@ trigger. A write failure can leave a partially emitted batch: earlier whole mess
 be acknowledged; later ones are not. Acknowledgement proves CLI output, not that the agent read it.
 
 Exit 0 means a one-shot batch completed; exit 6 means timeout, which may occur after partial output;
-exit 7 means an exclusive watch overlapped another watcher. Capture the command's exit status directly.
+exit 7 means an exclusive watch overlapped another watcher; exit 8 means `send` or `reply` was
+refused by the sender rate limit (`RateLimited`). Capture the command's exit status directly.
 Do not pipe it through `tail` or `head`: that can hide messages and the exit status. In other shell
 pipelines use `set -o pipefail` or capture the wait command's own status. The absolute timeout does
 not reset on held traffic or reconnects. No new announcement starts after expiry, but an already

@@ -9,7 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ use crate::proto::{
 	BindMode, BindResult, ClientFrame, DeliveryObservation, DeliveryPolicy, EndpointView, ErrorCode, EventView, HealthView, Kind, MAX_PAGE,
 	PROTOCOL_VERSION, ParticipantView, PushHold, Request, Response, ServerFrame, WatcherView, read_frame, write_frame,
 };
+use crate::ratelimit::{RateLimitHit, RateLimiter, SendLimits, retry_duration};
 use crate::store::{SYSTEM_SENDER, Store, StoreError, now_ms};
 use crate::{adapter, health, hub::Hub, journal, legacy, notify};
 
@@ -47,11 +48,16 @@ pub struct Config {
 	#[serde(default = "default_retry_backoff_ms")]
 	pub retry_backoff_ms: Vec<u64>,
 	/// Minimum time between two pushes to one endpoint while the message of the latest push is
-	/// unacknowledged, so a recipient that has not taken up a push is not handed another turn at once;
-	/// messages arriving meanwhile ride in the next push's digest. An acknowledgement ends it, so it is
-	/// not a ceiling on the wake rate: routine notices should be non-waking kinds.
+	/// unacknowledged and not taken up by a completed turn, so back-to-back messages coalesce into one
+	/// push digest. An acknowledgement or completed turn ends it.
 	#[serde(default = "default_push_min_interval_ms")]
 	pub push_min_interval_ms: u64,
+	/// Per-sender burst/minute token-bucket limit on `Request::Send`; 0 disables the minute bucket.
+	#[serde(default = "default_send_rate_per_min")]
+	pub send_rate_per_min: u32,
+	/// Per-sender hourly token-bucket limit on `Request::Send`; 0 disables the hour bucket.
+	#[serde(default = "default_send_rate_per_hour")]
+	pub send_rate_per_hour: u32,
 	/// While a submitted push is unacknowledged, no further push goes to that endpoint for this long,
 	/// so a busy agent's queue never fills with one prompt per message. After it, one more push may go
 	/// without an acknowledgement, so a lost ack cannot silence the endpoint forever.
@@ -89,7 +95,13 @@ fn default_retry_backoff_ms() -> Vec<u64> {
 	crate::store::RETRY_BACKOFF_MS.to_vec()
 }
 fn default_push_min_interval_ms() -> u64 {
-	5 * 60_000
+	10_000
+}
+fn default_send_rate_per_min() -> u32 {
+	8
+}
+fn default_send_rate_per_hour() -> u32 {
+	32
 }
 fn default_push_inflight_ms() -> u64 {
 	60 * 60_000
@@ -114,6 +126,8 @@ impl Default for Config {
 			adapter_timeout_ms: default_adapter_timeout_ms(),
 			retry_backoff_ms: default_retry_backoff_ms(),
 			push_min_interval_ms: default_push_min_interval_ms(),
+			send_rate_per_min: default_send_rate_per_min(),
+			send_rate_per_hour: default_send_rate_per_hour(),
 			push_inflight_ms: default_push_inflight_ms(),
 			push_coalesce: default_push_coalesce(),
 			health_interval_ms: default_health_interval_ms(),
@@ -149,6 +163,10 @@ pub struct ParticipantConf {
 	/// `progress`, `final`, or `all`). Every other message is stored and stays unacknowledged, and the next
 	/// waking push carries it in a digest. Default `["request"]`. A pull participant sees every message.
 	pub wake_kinds: Option<Vec<String>>,
+	/// Optional per-participant override for `send_rate_per_min` (0 disables the minute bucket).
+	pub send_rate_per_min: Option<u32>,
+	/// Optional per-participant override for `send_rate_per_hour` (0 disables the hour bucket).
+	pub send_rate_per_hour: Option<u32>,
 }
 
 /// The `wake_kinds` token that stands for every kind.
@@ -196,6 +214,15 @@ impl Config {
 			return Kind::ALL.to_vec();
 		}
 		Kind::ALL.into_iter().filter(|k| tokens.iter().any(|t| t == k.as_str())).collect()
+	}
+
+	/// Per-sender dual token-bucket limits for `name`, inheriting global defaults when unset.
+	pub fn send_limits(&self, name: &str) -> SendLimits {
+		let conf = self.participant.get(name);
+		SendLimits {
+			per_min: conf.and_then(|c| c.send_rate_per_min).unwrap_or(self.send_rate_per_min),
+			per_hour: conf.and_then(|c| c.send_rate_per_hour).unwrap_or(self.send_rate_per_hour),
+		}
 	}
 
 	pub fn knows(&self, who: &str) -> bool {
@@ -289,6 +316,8 @@ pub struct Shared {
 	pub next_watcher: AtomicU64,
 	/// The last health observation per inspected participant (`health.rs`).
 	pub health: Mutex<BTreeMap<String, HealthView>>,
+	/// Per-sender send rate limiter; acquired only after `store` (lock order `store -> rate_limiter`).
+	pub rate_limiter: Mutex<RateLimiter>,
 	/// The running adapter child's pid, so shutdown can stop it.
 	pub adapter_child: Mutex<Option<u32>>,
 	/// Held (flock) for the daemon's lifetime.
@@ -388,6 +417,10 @@ pub fn prepare(config: Config, state_dir: &Path, socket: &Path, config_path: &Pa
 		);
 	}
 	let head = store.head_seq().map_err(|e| e.to_string())?;
+	let seed_wall = now_ms();
+	let recent = store.recent_sender_timestamps(seed_wall.saturating_sub(3_600_000)).map_err(|e| e.to_string())?;
+	let mut rate_limiter = RateLimiter::new();
+	rate_limiter.seed_from_history(&recent, seed_wall, |name| config.send_limits(name), Instant::now());
 	if socket.exists() {
 		// Checked above: no live daemon answers, so this is a stale socket file from a crash.
 		std::fs::remove_file(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -405,6 +438,7 @@ pub fn prepare(config: Config, state_dir: &Path, socket: &Path, config_path: &Pa
 		watchers: Mutex::new(HashMap::new()),
 		next_watcher: AtomicU64::new(1),
 		health: Mutex::new(BTreeMap::new()),
+		rate_limiter: Mutex::new(rate_limiter),
 		adapter_child: Mutex::new(None),
 		state_lock: lock,
 	});
@@ -608,7 +642,7 @@ fn receipt_delivery(shared: &Shared, store: &Store, sender: &str, id: &str, dupl
 					let target = if fresh { format!("push to {recipient}") } else { format!("current endpoint {recipient}") };
 					match throttle_candidate {
                         Some(PushHold::MinimumInterval { attempt, message_id, started_at_ms, until_ms }) => facts.push(format!(
-                            "{target} held by the minimum interval for about {} more (attempt {attempt} started {} ago); {message_id} still unacknowledged, ack releases it",
+                            "{target} held by the minimum interval for about {} more (attempt {attempt} started {} ago); {message_id} still unacknowledged, ack releases it; may already be released by a completed turn",
                             receipt_duration(until_ms.saturating_sub(observed_at_ms)),
                             receipt_duration(observed_at_ms.saturating_sub(*started_at_ms)))),
                         Some(PushHold::InFlight { attempt, message_id, state, started_at_ms, until_ms }) => facts.push(format!(
@@ -692,25 +726,63 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 			}
 			(Err(e), _) | (_, Err(e)) => err(e),
 		},
-		Request::Send(req) => match store.send(&req) {
-			Ok(mut r) => {
-				wrote = !r.duplicate;
-				let to = store.receive(&req.from, &r.id).map(|m| m.recipient).unwrap_or_default();
-				// Never refuses: a recipient whose last turn failed is still sent to, and the sender is told.
-				r.warning = shared.health.lock().ok().and_then(|h| h.get(&to).and_then(|v| health::send_warning(&to, v)));
-				// Advisory enrichment must never turn a durable send into an error or skip its hub wake.
-				r.delivery = Some(receipt_delivery(shared, &store, &req.from, &r.id, r.duplicate));
-				if !r.duplicate {
-					journal::log(
-						journal::PRIORITY_INFO,
-						&format!("stored {} {} {}->{}", req.kind.as_str(), r.id, req.from, to),
-						&[("SENDER", &req.from), ("RECIPIENT", &to), ("MESSAGE_ID", &r.id), ("EVENT", "stored")],
+		Request::Send(req) => {
+			let limits = shared.config().send_limits(&req.from);
+			let now = Instant::now();
+			let mut rate_hit: Option<RateLimitHit> = None;
+			match store.send_with_gate(&req, |sender| {
+				let mut rl = shared.rate_limiter.lock().map_err(|_| StoreError::new(ErrorCode::Storage, "rate limiter lock poisoned"))?;
+				if let Err(hit) = rl.check(sender, limits, now) {
+					let msg = format!(
+						"rate limit exceeded for {sender} ({} bucket exhausted; retry in {}; {} ms)",
+						hit.limit,
+						retry_duration(hit.retry_after_ms),
+						hit.retry_after_ms,
 					);
+					rate_hit = Some(hit);
+					return Err(StoreError::new(ErrorCode::RateLimited, msg));
 				}
-				Response::Stored(r)
+				Ok(())
+			}) {
+				Ok(mut r) => {
+					wrote = !r.duplicate;
+					if !r.duplicate
+						&& let Ok(mut rl) = shared.rate_limiter.lock()
+					{
+						let suppressed = rl.record(&req.from, limits, now);
+						if suppressed > 0 {
+							let count = suppressed.to_string();
+							journal::log(
+								journal::PRIORITY_NOTICE,
+								&format!("{} resumed after {suppressed} suppressed rate-limit rejection(s)", req.from),
+								&[("SENDER", &req.from), ("EVENT", "rate_limited"), ("SUPPRESSED", &count)],
+							);
+						}
+					}
+					let to = store.receive(&req.from, &r.id).map(|m| m.recipient).unwrap_or_default();
+					// Never refuses: a recipient whose last turn failed is still sent to, and the sender is told.
+					r.warning = shared.health.lock().ok().and_then(|h| h.get(&to).and_then(|v| health::send_warning(&to, v)));
+					// Advisory enrichment must never turn a durable send into an error or skip its hub wake.
+					r.delivery = Some(receipt_delivery(shared, &store, &req.from, &r.id, r.duplicate));
+					if !r.duplicate {
+						journal::log(
+							journal::PRIORITY_INFO,
+							&format!("stored {} {} {}->{}", req.kind.as_str(), r.id, req.from, to),
+							&[("SENDER", &req.from), ("RECIPIENT", &to), ("MESSAGE_ID", &r.id), ("EVENT", "stored")],
+						);
+					}
+					Response::Stored(r)
+				}
+				Err(e) => {
+					if let Some(hit) = rate_hit
+						&& hit.log_first
+					{
+						journal::log(journal::PRIORITY_WARNING, &e.message, &[("SENDER", &req.from), ("EVENT", "rate_limited")]);
+					}
+					err(e)
+				}
 			}
-			Err(e) => err(e),
-		},
+		}
 		Request::Receive { as_, id } => store.receive(&as_, &id).map(Response::Message).unwrap_or_else(err),
 		Request::Ack { as_, ids } => match store.ack(&as_, &ids) {
 			Ok((acknowledged, already)) => {
@@ -1125,6 +1197,7 @@ mod directory_tests {
 		assert_eq!((c.health_interval_ms, c.health_stall_ms, c.codex_sessions()), (0, 5, PathBuf::from("/x/sessions")));
 		let d = Config::default();
 		assert_eq!((d.health_interval_ms, d.health_stall_ms), (300_000, 1_800_000));
+		assert_eq!((d.push_min_interval_ms, d.send_rate_per_min, d.send_rate_per_hour), (10_000, 8, 32));
 	}
 
 	#[test]
@@ -1357,7 +1430,7 @@ mod receipt_delivery_tests {
 		let attempt = f.start_attempt(&first.id);
 		let d = observation(f.send("next", Kind::Request, None));
 		assert!(d.text.starts_with("push to codex held by the minimum interval"));
-		assert!(!d.text.contains("completed turn"));
+		assert!(d.text.contains("may already be released by a completed turn"));
 		assert!(!d.text.contains(" ms"));
 		let DeliveryPolicy::Push { throttle_candidate, completion_checked, .. } = d.policy else { panic!() };
 		assert!(!completion_checked);
@@ -1403,7 +1476,11 @@ mod receipt_delivery_tests {
 		f.start_attempt(&first.id);
 		let d = observation(f.send("held", Kind::Request, None));
 		assert!(d.text.starts_with("push to codex held by the minimum interval"), "{}", d.text);
-		assert!(d.text.contains(&format!("{} still unacknowledged, ack releases it", first.id)), "{}", d.text);
+		assert!(
+			d.text.contains(&format!("{} still unacknowledged, ack releases it; may already be released by a completed turn", first.id)),
+			"{}",
+			d.text
+		);
 		let DeliveryPolicy::Push { throttle_candidate, .. } = d.policy else { panic!() };
 		assert!(matches!(&throttle_candidate, Some(PushHold::MinimumInterval { message_id, .. }) if *message_id == first.id));
 		assert_eq!(throttle_candidate, f.shared.store.lock().unwrap().push_hold(&ep, d.observed_at_ms, 1000, 60000, None).unwrap());
@@ -1581,11 +1658,14 @@ fn normalized(config: &Config) -> serde_json::Value {
 	let mut participants = serde_json::Map::new();
 	for name in config.participant_names() {
 		let conf = config.participant.get(&name).cloned().unwrap_or_default();
+		let limits = config.send_limits(&name);
 		participants.insert(
 			name.clone(),
 			serde_json::json!({
 				"product": conf.product, "tier": conf.tier,
 				"wake_kinds": config.wake_kinds(&name),
+				"send_rate_per_min": limits.per_min,
+				"send_rate_per_hour": limits.per_hour,
 			}),
 		);
 	}
@@ -1873,5 +1953,127 @@ mod refresh_tests {
 		writer.join().unwrap();
 		let store = f.shared.store.lock().unwrap();
 		assert!(store.participants().unwrap().contains("new") && f.shared.config().knows("new"));
+	}
+
+	#[test]
+	fn send_rate_defaults_overrides_and_config_apply_rules() {
+		let c: Config = toml::from_str(
+			"participants = ['claude', 'codex', 'sluice']
+send_rate_per_min = 6
+send_rate_per_hour = 24
+[participant.claude]
+send_rate_per_hour = 40
+[participant.sluice]
+send_rate_per_min = 0
+send_rate_per_hour = 0
+",
+		)
+		.unwrap();
+		assert_eq!(c.send_limits("codex"), SendLimits { per_min: 6, per_hour: 24 });
+		assert_eq!(c.send_limits("claude"), SendLimits { per_min: 6, per_hour: 40 });
+		assert_eq!(c.send_limits("sluice"), SendLimits { per_min: 0, per_hour: 0 });
+
+		// Explicit defaults normalize identically to omitted overrides.
+		let omitted = parse("participants=['a']");
+		let explicit = parse(
+			"participants=['a']
+[participant.a]
+send_rate_per_min=8
+send_rate_per_hour=32",
+		);
+		assert_eq!(config_revision(&omitted), config_revision(&explicit));
+
+		// Changing global or existing participant send rates is refused by ConfigApply (add-only).
+		let f = Fixture::new();
+		let rev = f.candidate(
+			"send_rate_per_min = 12
+",
+		);
+		refused(refresh_config(&f.shared, Some(&rev)), &["send_rate_per_min"]);
+		let rev = f.candidate(
+			"[participant.claude]
+send_rate_per_hour = 50
+",
+		);
+		refused(refresh_config(&f.shared, Some(&rev)), &["changed participant claude"]);
+
+		// Adding a new participant with custom limits succeeds and takes effect at once.
+		let rev = f.candidate(
+			"[participant.burst]
+send_rate_per_min = 2
+send_rate_per_hour = 10
+",
+		);
+		let Response::ConfigRefresh { added, applied, .. } = refresh_config(&f.shared, Some(&rev)) else { panic!() };
+		assert!(applied && added == ["burst"]);
+		assert_eq!(f.shared.config().send_limits("burst"), SendLimits { per_min: 2, per_hour: 10 });
+		for i in 0..2 {
+			let req = crate::proto::SendReq {
+				from: "burst".into(),
+				to: Some("claude".into()),
+				conversation: Some("c".into()),
+				kind: Kind::Info,
+				reply_to: None,
+				idempotency_key: format!("k{i}"),
+				summary: None,
+				body: "hi".into(),
+			};
+			assert!(matches!(dispatch(&f.shared, Request::Send(req)), Response::Stored(_)));
+		}
+		let third = crate::proto::SendReq {
+			from: "burst".into(),
+			to: Some("claude".into()),
+			conversation: Some("c".into()),
+			kind: Kind::Info,
+			reply_to: None,
+			idempotency_key: "k2".into(),
+			summary: None,
+			body: "hi".into(),
+		};
+		assert!(matches!(dispatch(&f.shared, Request::Send(third)), Response::Error { code: ErrorCode::RateLimited, .. }));
+	}
+
+	#[test]
+	fn concurrent_sends_from_one_sender_admit_exact_token_budget() {
+		let dir = std::env::temp_dir().join(format!("chatd-conc-rl-{}", uuid::Uuid::new_v4()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let cfg: Config = toml::from_str(
+			"health_interval_ms=0
+send_rate_per_min=4
+send_rate_per_hour=32
+",
+		)
+		.unwrap();
+		let (shared, listener) = prepare(cfg, &dir.join("state"), &dir.join("socket"), &dir.join("config")).unwrap();
+		drop(listener);
+		let n = 16usize;
+		let barrier = Arc::new(std::sync::Barrier::new(n));
+		let mut joins = Vec::new();
+		for i in 0..n {
+			let shared = shared.clone();
+			let barrier = barrier.clone();
+			joins.push(std::thread::spawn(move || {
+				let req = crate::proto::SendReq {
+					from: "claude".into(),
+					to: Some("codex".into()),
+					conversation: Some("c".into()),
+					kind: Kind::Info,
+					reply_to: None,
+					idempotency_key: format!("conc-{i}"),
+					summary: None,
+					body: format!("body {i}"),
+				};
+				barrier.wait();
+				dispatch(&shared, Request::Send(req))
+			}));
+		}
+		let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+		let stored = results.iter().filter(|r| matches!(r, Response::Stored(_))).count();
+		let limited = results.iter().filter(|r| matches!(r, Response::Error { code: ErrorCode::RateLimited, .. })).count();
+		assert_eq!(stored, 4);
+		assert_eq!(limited, n - 4);
+		let rows = shared.store.lock().unwrap().recent_sender_timestamps(0).unwrap();
+		assert_eq!(rows.len(), 4);
+		let _ = std::fs::remove_dir_all(dir);
 	}
 }

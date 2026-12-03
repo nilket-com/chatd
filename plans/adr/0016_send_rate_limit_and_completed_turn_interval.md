@@ -1,6 +1,6 @@
 # ADR 0016: Per-sender send rate limit and completed-turn minimum interval release
 
-Status: Proposed
+Status: Accepted
 
 Implementation plan: ../impl/0016_send_rate_limit_and_completed_turn_interval.md.
 Scope: per-sender dual token-bucket rate limiting on `Request::Send`, `ErrorCode::RateLimited` and

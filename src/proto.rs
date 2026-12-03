@@ -632,6 +632,7 @@ pub enum ErrorCode {
 	TooLarge,
 	VersionMismatch,
 	Busy,
+	RateLimited,
 	Storage,
 	Unavailable,
 }

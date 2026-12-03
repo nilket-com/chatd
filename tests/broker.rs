@@ -30,7 +30,8 @@ impl Env {
 		// check would read the real ~/.codex. Prepended, so the key stays top-level ahead of any table.
 		// Tests of delivery mechanics run unthrottled unless they set the push throttle themselves.
 		let throttle = if config.contains("push_") { "" } else { "push_min_interval_ms = 0\npush_inflight_ms = 0\n" };
-		std::fs::write(dir.join("config.toml"), format!("health_interval_ms = 0\n{throttle}{config}")).unwrap();
+		let rate = if config.contains("send_rate_") { "" } else { "send_rate_per_min = 0\nsend_rate_per_hour = 0\n" };
+		std::fs::write(dir.join("config.toml"), format!("health_interval_ms = 0\n{throttle}{rate}{config}")).unwrap();
 		Env { dir, daemon: None }
 	}
 
@@ -3034,4 +3035,218 @@ fn bulk_apply_notifies_attached_watcher_after_commit() {
 	assert_eq!(event.message_id.as_deref(), Some(id.as_str()));
 	let status = e.cli(&["status"], None);
 	assert!(stdout(&status).contains("omitted 0 acknowledged or retired candidates"));
+}
+
+// ---- send rate limiting and completed-turn minimum interval release ----
+
+fn stop_and_read_stderr(e: &mut Env) -> String {
+	if let Some(child) = e.daemon.take() {
+		let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+		let out = child.wait_with_output().unwrap();
+		return String::from_utf8_lossy(&out.stderr).into_owned();
+	}
+	String::new()
+}
+
+fn utc_rfc3339_ms(ms: i64) -> String {
+	let secs = ms.div_euclid(1000);
+	let rem_ms = ms.rem_euclid(1000);
+	// Howard Hinnant civil_from_days algorithm.
+	let days = secs.div_euclid(86_400) + 719_468;
+	let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+	let doe = (days - era * 146_097) as u64;
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+	let y = (yoe as i64) + era * 400;
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	let mp = (5 * doy + 2) / 153;
+	let d = doy - (153 * mp + 2) / 5 + 1;
+	let m = if mp < 10 { mp + 3 } else { mp - 9 };
+	let y = y + i64::from(m <= 2);
+	let sod = secs.rem_euclid(86_400);
+	let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+	format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem_ms:03}Z")
+}
+
+#[test]
+fn send_rate_limit_default_burst_exit_8_idempotency_isolation_and_damped_logs() {
+	// Explicit default values so Env::new keeps rate limiting active (matching Config::default()).
+	let mut e = Env::new("send_rate_per_min = 8\nsend_rate_per_hour = 32\n");
+	e.start();
+	// 8 sends (including request, info, and reply kinds) drain the default 8/min burst.
+	let req_id = e.send("claude", "codex", "c", Kind::Request, "k0", "req 0");
+	for i in 1..8 {
+		let out = e.cli(
+			&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", &format!("k{i}")],
+			Some("hello"),
+		);
+		assert!(out.status.success(), "send {i} failed: {}", String::from_utf8_lossy(&out.stderr));
+	}
+	// 9th send fails fast with exit 8 and leaves no row or key stored.
+	for attempt in 0..4 {
+		let blocked = e.cli(
+			&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "request", "--idempotency-key", "blocked-key"],
+			Some("too fast"),
+		);
+		assert_eq!(blocked.status.code(), Some(8), "attempt {attempt}: {}", String::from_utf8_lossy(&blocked.stderr));
+		let err = String::from_utf8_lossy(&blocked.stderr);
+		assert!(err.contains("RateLimited") && err.contains("8/min") && err.contains("retry in"), "{err}");
+	}
+	// Rejected send wrote nothing and did not consume its idempotency key.
+	assert!(matches!(
+		e.call(Request::Lookup { sender: "claude".into(), idempotency_key: "blocked-key".into() }),
+		Response::Error { code: ErrorCode::NotFound, .. }
+	));
+	// Identical duplicate retry still succeeds while exhausted.
+	let dup = e.cli(
+		&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", "k1"],
+		Some("hello"),
+	);
+	assert!(dup.status.success(), "duplicate must not be rate limited: {}", String::from_utf8_lossy(&dup.stderr));
+	// Sender isolation: codex can still reply (and send) while claude is exhausted.
+	let rep = e.cli(&["reply", "--as", "codex", "--to-message", &req_id, "--final", "--idempotency-key", "rep0"], Some("done"));
+	assert!(rep.status.success(), "other sender unaffected: {}", String::from_utf8_lossy(&rep.stderr));
+	// Non-send operations (ack, status) still work for the exhausted sender.
+	let st = e.cli(&["status", "--as", "claude"], None);
+	assert!(st.status.success());
+
+	// Daemon stderr logged only ONE rate_limited warning across all 4 consecutive rejections.
+	let stderr_log = stop_and_read_stderr(&mut e);
+	let rl_lines: Vec<&str> = stderr_log.lines().filter(|l| l.contains("event=rate_limited")).collect();
+	assert_eq!(rl_lines.len(), 1, "expected damped single warning, got: {rl_lines:?}");
+}
+
+#[test]
+fn send_rate_limit_refill_allows_same_key_retry_and_logs_suppressed_summary() {
+	// 120/min => 1 token every 500 ms (capacity 120 is large; instead use a small fast refill? Wait: capacity = per_min).
+	// Use per_min = 60, per_hour = 0: wait — draining 60 is fast (<100 ms) and 1 token refills in 1000 ms!
+	let mut e = Env::new("send_rate_per_min = 60\nsend_rate_per_hour = 0\n");
+	e.start();
+	for i in 0..60 {
+		let r = e.call(Request::Send(SendReq {
+			from: "claude".into(),
+			to: Some("codex".into()),
+			conversation: Some("c".into()),
+			kind: Kind::Info,
+			reply_to: None,
+			idempotency_key: format!("b{i}"),
+			summary: None,
+			body: "x".into(),
+		}));
+		assert!(matches!(r, Response::Stored(_)), "send {i}: {r:?}");
+	}
+	// Three consecutive rejections with the same key (first logged, 2 suppressed).
+	for _ in 0..3 {
+		let out = e.cli(
+			&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", "retry-me"],
+			Some("after refill"),
+		);
+		assert_eq!(out.status.code(), Some(8));
+	}
+	// Wait slightly over 1 second for 1 token to refill, then retry the exact same key.
+	std::thread::sleep(Duration::from_millis(1_150));
+	let ok = e.cli(
+		&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", "retry-me"],
+		Some("after refill"),
+	);
+	assert!(ok.status.success(), "retry after refill failed: {}", String::from_utf8_lossy(&ok.stderr));
+	assert!(!String::from_utf8_lossy(&ok.stdout).contains("already stored"));
+
+	let stderr_log = stop_and_read_stderr(&mut e);
+	let rl_lines: Vec<&str> = stderr_log.lines().filter(|l| l.contains("event=rate_limited")).collect();
+	assert_eq!(rl_lines.len(), 2, "expected 1 first-rejection warning + 1 resumed summary: {rl_lines:?}");
+	assert!(rl_lines[0].starts_with("<4>"), "{}", rl_lines[0]);
+	assert!(rl_lines[1].starts_with("<5>") && rl_lines[1].contains("suppressed=2"), "{}", rl_lines[1]);
+}
+
+#[test]
+fn send_rate_limit_survives_daemon_restart_via_sqlite_seeding() {
+	let mut e = Env::new("send_rate_per_min = 3\nsend_rate_per_hour = 32\n");
+	e.start();
+	for i in 0..3 {
+		e.send("claude", "codex", "c", Kind::Info, &format!("pre-{i}"), "hi");
+	}
+	// Exhausted before restart.
+	let before = e.cli(
+		&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", "post-0"],
+		Some("blocked"),
+	);
+	assert_eq!(before.status.code(), Some(8));
+
+	// Restart daemon immediately: seeding from SQLite preserves the drained 3/min bucket (20 s per token).
+	let _ = stop_and_read_stderr(&mut e);
+	e.start();
+	let after = e.cli(
+		&["send", "--as", "claude", "--to", "codex", "--conversation", "c", "--kind", "info", "--idempotency-key", "post-1"],
+		Some("still blocked"),
+	);
+	assert_eq!(after.status.code(), Some(8), "restart must preserve drained bucket: {}", String::from_utf8_lossy(&after.stderr));
+}
+
+#[test]
+fn send_rate_limit_concurrent_clients_admit_exact_budget() {
+	let mut e = Env::new("send_rate_per_min = 5\nsend_rate_per_hour = 32\n");
+	e.start();
+	let sock = e.socket();
+	let n = 15usize;
+	let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+	let mut joins = Vec::new();
+	for i in 0..n {
+		let sock = sock.clone();
+		let barrier = barrier.clone();
+		joins.push(std::thread::spawn(move || {
+			let mut client = Client::connect(&sock, Some(Duration::from_secs(10))).unwrap();
+			barrier.wait();
+			client
+				.call(Request::Send(SendReq {
+					from: "claude".into(),
+					to: Some("codex".into()),
+					conversation: Some("c".into()),
+					kind: Kind::Info,
+					reply_to: None,
+					idempotency_key: format!("c-{i}"),
+					summary: None,
+					body: format!("msg {i}"),
+				}))
+				.unwrap()
+		}));
+	}
+	let responses: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+	let stored = responses.iter().filter(|r| matches!(r, Response::Stored(_))).count();
+	let limited = responses.iter().filter(|r| matches!(r, Response::Error { code: ErrorCode::RateLimited, .. })).count();
+	assert_eq!(stored, 5);
+	assert_eq!(limited, n - 5);
+}
+
+#[test]
+fn completed_turn_releases_minimum_interval_in_live_adapter() {
+	let sessions = std::env::temp_dir().join(format!("chatd-sessions-{}", uuid::Uuid::new_v4()));
+	let day = sessions.join("2026/12/03");
+	std::fs::create_dir_all(&day).unwrap();
+	let mut e = Env::new(&format!(
+		"heartbeat_ms = 300\nadapter_timeout_ms = 1500\npush_min_interval_ms = 300000\npush_inflight_ms = 3600000\ncodex_sessions_dir = \"{}\"\n[participant.codex]\nproduct = \"codex\"\n",
+		sessions.display()
+	));
+	e.start();
+	let exe = fake_codex(&e, "exit 0");
+	let session = "sess-min-interval";
+	register(&e, &exe, session);
+	let first = e.send("claude", "codex", "c", Kind::Request, "first", "work 1");
+	wait_for("first push", Duration::from_secs(5), || attempts(&e, &first) == vec!["submitted"]);
+	// Send second request without acknowledging the first: held by the 5-minute minimum interval.
+	let second = e.send("claude", "codex", "c", Kind::Request, "second", "work 2");
+	std::thread::sleep(Duration::from_millis(1200));
+	assert!(attempts(&e, &second).is_empty(), "held while no ack and no completed turn");
+
+	// Write a Codex rollout log showing a completed turn that STARTED strictly after the first push.
+	let started_ts = utc_rfc3339_ms(chatd::store::now_ms() + 1_000);
+	let done_ts = utc_rfc3339_ms(chatd::store::now_ms() + 2_000);
+	let log_path = day.join(format!("rollout-2026-12-03T00-00-00-{session}.jsonl"));
+	let content = format!(
+		"{{\"timestamp\":\"{started_ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_attribution\":{{\"turn_id\":\"t1\"}}}}}}\n{{\"timestamp\":\"{done_ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t1\",\"last_agent_message\":\"ok\",\"error\":null}}}}\n"
+	);
+	std::fs::write(&log_path, content).unwrap();
+
+	// Adapter polls every 1s; completed-turn evidence releases both MinimumInterval and InFlight.
+	wait_for("second push released by completed turn", Duration::from_secs(5), || attempts(&e, &second) == vec!["submitted"]);
+	let _ = std::fs::remove_dir_all(&sessions);
 }

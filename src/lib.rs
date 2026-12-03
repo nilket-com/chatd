@@ -10,6 +10,7 @@ pub mod notify;
 pub mod paths;
 pub mod pending;
 pub mod proto;
+pub mod ratelimit;
 pub mod restore;
 pub mod server;
 pub mod store;

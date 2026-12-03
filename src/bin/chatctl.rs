@@ -18,6 +18,7 @@ const EXIT_NOT_FOUND: u8 = 4;
 const EXIT_REFUSED: u8 = 5;
 const EXIT_TIMEOUT: u8 = 6;
 const EXIT_WATCHED: u8 = 7;
+const EXIT_RATE_LIMITED: u8 = 8;
 
 #[derive(Parser)]
 #[command(name = "chatctl", version, about = "Durable local messages between coding agents")]
@@ -337,6 +338,7 @@ fn call(req: Request) -> Result<Response, ExitCode> {
 			Err(ExitCode::from(match code {
 				ErrorCode::NotFound => EXIT_NOT_FOUND,
 				ErrorCode::Unavailable => EXIT_UNAVAILABLE,
+				ErrorCode::RateLimited => EXIT_RATE_LIMITED,
 				_ => EXIT_REFUSED,
 			}))
 		}

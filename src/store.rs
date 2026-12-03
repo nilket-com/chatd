@@ -352,6 +352,16 @@ impl Store {
 	/// Stores a message (or reply). Identical retries with the same sender/key return the original
 	/// receipt; the same key with different content refuses.
 	pub fn send(&mut self, req: &SendReq) -> Result<Receipt> {
+		self.send_with_gate(req, |_| Ok(()))
+	}
+
+	/// Like `send`, running `gate(&req.from)` after validation and idempotency checks and before
+	/// opening the write transaction. Validation failures, duplicates and key conflicts bypass `gate`,
+	/// and a refusal from `gate` leaves no message or idempotency record in the store.
+	pub fn send_with_gate<F>(&mut self, req: &SendReq, gate: F) -> Result<Receipt>
+	where
+		F: FnOnce(&str) -> Result<()>,
+	{
 		self.require_participant(&req.from)?;
 		if !valid_token(&req.idempotency_key, MAX_KEY_LEN) {
 			return Err(StoreError::new(ErrorCode::BadRequest, "idempotency key must be 1-128 of [A-Za-z0-9-_.:]"));
@@ -432,6 +442,8 @@ impl Store {
 			};
 		}
 
+		gate(&req.from)?;
+
 		let id = uuid::Uuid::now_v7().to_string();
 		let now = now_ms();
 		let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -475,6 +487,17 @@ impl Store {
 		self.receipt_for(sender, key)?
 			.map(|(r, _)| r)
 			.ok_or_else(|| StoreError::new(ErrorCode::NotFound, format!("no message from {sender} with key {key}")))
+	}
+
+	/// Non-system accepted sends strictly after `since_ms`, oldest first, for startup rate-limiter seeding.
+	pub fn recent_sender_timestamps(&self, since_ms: i64) -> Result<Vec<(String, i64)>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT sender, created_at_ms FROM messages WHERE sender <> ?1 AND created_at_ms > ?2 ORDER BY created_at_ms ASC, seq ASC",
+		)?;
+		let rows = stmt
+			.query_map(params![SYSTEM_SENDER, since_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+			.collect::<std::result::Result<Vec<_>, _>>()?;
+		Ok(rows)
 	}
 
 	/// The full message. Inspection never acknowledges.
@@ -1009,9 +1032,8 @@ impl Store {
 	/// push of a still-unacknowledged message started within `inflight_ms`. An old session's attempts
 	/// cannot throttle a new binding.
 	/// `handled_since` is when the recipient's newest completed turn STARTED, if its session log shows
-	/// one: a push submitted before then was taken up by a turn that has finished, so it no longer holds
-	/// the in-flight window even if that turn did not acknowledge it. Without this, one unacknowledged
-	/// push silences every later one until `inflight_ms` passes.
+	/// one: a push started before then was taken up by a turn that has finished, so it no longer holds
+	/// either the minimum interval or the in-flight window even if that turn did not acknowledge it.
 	pub fn push_allowed(
 		&self,
 		ep: &EndpointView,
@@ -1034,7 +1056,7 @@ impl Store {
 		handled_since: Option<i64>,
 	) -> Result<Option<PushHold>> {
 		// The interval spaces pushes to a recipient that has not taken up the last one; once that
-		// message is acknowledged it holds nothing.
+		// message is acknowledged or taken up by a completed turn, it holds nothing.
 		let last: Option<(i64, String, i64, bool)> = self
 			.conn
 			.query_row(
@@ -1048,7 +1070,9 @@ impl Store {
 			)
 			.optional()?;
 		if let Some((attempt, message_id, started_at_ms, false)) = last
+			&& min_interval_ms > 0
 			&& now - started_at_ms < min_interval_ms
+			&& handled_since.is_none_or(|since| started_at_ms >= since)
 		{
 			return Ok(Some(PushHold::MinimumInterval {
 				attempt,
@@ -1626,8 +1650,9 @@ mod tests {
 		assert!(!s.push_allowed(&ep, now, 0, 3_600_000, Some(pushed_at)).unwrap());
 		// A completed turn that started after the push took it up: the hold is released.
 		assert!(s.push_allowed(&ep, now, 0, 3_600_000, Some(pushed_at + 1)).unwrap());
-		// The minimum interval still applies regardless of turn evidence.
-		assert!(!s.push_allowed(&ep, now, 300_000, 3_600_000, Some(pushed_at + 1)).unwrap());
+		// Completed-turn evidence releases the minimum interval too, while an equal start does not.
+		assert!(!s.push_allowed(&ep, now, 300_000, 3_600_000, Some(pushed_at)).unwrap());
+		assert!(s.push_allowed(&ep, now, 300_000, 3_600_000, Some(pushed_at + 1)).unwrap());
 		// Nothing is acknowledged or replayed by the release: the message stays unread and attempted once.
 		assert!(s.unacknowledged_page("codex", None, 0, 10).unwrap().iter().any(|m| m.id == id));
 		assert_eq!(s.attempts_for(&id).unwrap().len(), 1);
@@ -1698,9 +1723,18 @@ mod tests {
 				"{state}: the interval keeps precedence over the in-flight window"
 			);
 			assert!(
-				!s.push_allowed(&ep, now, 300_000, 0, Some(started + 1)).unwrap(),
-				"{state}: completed-turn evidence does not release the interval"
+				!s.push_allowed(&ep, now, 300_000, 0, Some(started)).unwrap(),
+				"{state}: a turn that started at the push does not release the interval"
 			);
+			assert!(
+				!s.push_allowed(&ep, now, 300_000, 0, Some(started - 1)).unwrap(),
+				"{state}: an earlier turn does not release the interval"
+			);
+			assert!(
+				s.push_allowed(&ep, now, 300_000, 0, Some(started + 1)).unwrap(),
+				"{state}: completed-turn evidence after the push releases the interval"
+			);
+			assert!(s.push_allowed(&ep, now, 0, 0, None).unwrap(), "{state}: a zero minimum interval imposes no hold");
 			assert!(s.push_allowed(&ep, started + 300_000, 300_000, 0, None).unwrap(), "{state}: the interval elapses");
 			s.ack("codex", std::slice::from_ref(&first)).unwrap();
 			assert_eq!(s.push_hold(&ep, now, 300_000, 3_600_000, None).unwrap(), None, "{state}: the ack releases both rules");
@@ -1743,6 +1777,89 @@ mod tests {
 		s.ack("codex", std::slice::from_ref(&current)).unwrap();
 		assert!(s.push_allowed(&fresh, now_ms(), 300_000, 0, None).unwrap(), "the new binding's ack releases it");
 		assert!(s.unacknowledged_page("codex", None, 0, 10).unwrap().iter().any(|m| m.id == stale), "the old message stays unread");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn send_with_gate_runs_only_for_valid_new_sends_and_leaves_no_row_on_refusal() {
+		let (mut s, dir) = store();
+		let mut called = 0usize;
+		let mut req = SendReq {
+			from: "nobody".into(),
+			to: Some("codex".into()),
+			conversation: Some("c".into()),
+			kind: Kind::Request,
+			reply_to: None,
+			idempotency_key: "k1".into(),
+			summary: None,
+			body: "hello".into(),
+		};
+		// Validation error does not invoke gate.
+		assert_eq!(
+			s.send_with_gate(&req, |_| {
+				called += 1;
+				Ok(())
+			})
+			.unwrap_err()
+			.code,
+			ErrorCode::UnknownParticipant
+		);
+		assert_eq!(called, 0);
+
+		// Refused gate writes no row and consumes no idempotency key.
+		req.from = "claude".into();
+		let head_before = s.head_seq().unwrap();
+		let err = s
+			.send_with_gate(&req, |_| {
+				called += 1;
+				Err(StoreError::new(ErrorCode::RateLimited, "rate limited"))
+			})
+			.unwrap_err();
+		assert_eq!(err.code, ErrorCode::RateLimited);
+		assert_eq!(called, 1);
+		assert_eq!(s.head_seq().unwrap(), head_before);
+		assert_eq!(s.lookup("claude", "k1").unwrap_err().code, ErrorCode::NotFound);
+
+		// Retrying with the exact same key succeeds once the gate allows it.
+		let stored = s
+			.send_with_gate(&req, |_| {
+				called += 1;
+				Ok(())
+			})
+			.unwrap();
+		assert!(!stored.duplicate);
+		assert_eq!(called, 2);
+
+		// Identical duplicate does not invoke gate.
+		let dup = s
+			.send_with_gate(&req, |_| {
+				called += 1;
+				Ok(())
+			})
+			.unwrap();
+		assert!(dup.duplicate);
+		assert_eq!(dup.id, stored.id);
+		assert_eq!(called, 2);
+
+		// Conflicting key does not invoke gate.
+		req.body = "different".into();
+		assert_eq!(
+			s.send_with_gate(&req, |_| {
+				called += 1;
+				Ok(())
+			})
+			.unwrap_err()
+			.code,
+			ErrorCode::Conflict
+		);
+		assert_eq!(called, 2);
+
+		// recent_sender_timestamps returns non-system sends strictly after since_ms in chronological order.
+		s.health_transition("codex", "ok", &[("codex".into(), "notice".into(), "body".into())]).unwrap();
+		let recent = s.recent_sender_timestamps(0).unwrap();
+		assert_eq!(recent.len(), 1);
+		assert_eq!(recent[0].0, "claude");
+		assert!(s.recent_sender_timestamps(recent[0].1).unwrap().is_empty());
 		let _ = std::fs::remove_dir_all(dir);
 	}
 }

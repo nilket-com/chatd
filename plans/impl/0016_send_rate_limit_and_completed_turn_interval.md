@@ -1,6 +1,6 @@
 # Implementation plan 0016: Per-sender send rate limit and completed-turn minimum interval release
 
-Status: Proposed
+Status: Implemented
 
 Paired ADR: ../adr/0016_send_rate_limit_and_completed_turn_interval.md.
 
@@ -96,3 +96,37 @@ Paired ADR: ../adr/0016_send_rate_limit_and_completed_turn_interval.md.
      rejection, and charging duplicates) to confirm the new tests fail on each regression.
    - Verify `cargo test` (including `formatting` and `commit_history`), `cargo fmt --check`, and
      `cargo clippy --all-targets -- -D warnings`.
+
+## Results
+
+Added `src/ratelimit.rs` using exact `u128` window-scaled integer token buckets on a monotonic
+clock (`Instant`), seeded once in `server::prepare` from `Store::recent_sender_timestamps` over the
+last hour of non-system accepted messages. `Store::send_with_gate` runs validation and idempotency
+lookup (`receipt_for`) before checking the gate and before starting the SQLite write transaction;
+`dispatch` runs the check, SQLite commit and post-commit token debit inside its single `store` lock
+critical section (`store -> rate_limiter` lock order). Rejection logging is damped to one
+`PRIORITY_WARNING` (`EVENT=rate_limited`) per exhausted episode plus one `PRIORITY_NOTICE`
+(`SUPPRESSED=N`) on the sender's next fresh admission when rejections were suppressed.
+
+Added `ErrorCode::RateLimited` (`"rate_limited"`), `EXIT_RATE_LIMITED = 8` in `chatctl` with no
+auto-retry, global defaults `send_rate_per_min = 8` and `send_rate_per_hour = 32` with optional
+`[participant.<name>]` overrides normalized for ADR 0012 add-only `ConfigApply`, and lowered
+`default_push_min_interval_ms()` from `300_000` to `10_000`. Updated `Store::push_hold` so
+`PushHold::MinimumInterval` requires `min_interval_ms > 0` and
+`handled_since.is_none_or(|since| started_at_ms >= since)`, and updated `receipt_delivery` and
+`README.md`.
+
+Verification on `strix`:
+- `cargo fmt --check`: PASS.
+- `cargo clippy --all-targets -- -D warnings`: PASS.
+- `cargo test --lib`: 72/72 PASS (6 new unit tests in `ratelimit.rs`, 1 new store gate/history test
+  plus updated minimum-interval tests in `store.rs`, 2 new config/concurrency tests plus updated
+  receipt tests in `server.rs`).
+- Integration tests: `broker` 115/115 PASS (5 new end-to-end tests covering default `8/min` burst,
+  exit code 8, duplicate exemption, sender isolation, damped stderr logs, refill retry with same
+  key, restart SQLite seeding, 15 concurrent clients with budget 5, and live adapter completed-turn
+  release of `MinimumInterval`), `bulk` PASS, `current` PASS, `formatting` PASS, `graphs` 34/34
+  PASS, `health` 6/6 PASS.
+- `python3 -B -m unittest discover -s ci -p test_commit_subjects.py`: PASS.
+- Mutation checks: removing `handled_since` from `MinimumInterval`, debiting the minute or hour
+  bucket on rejection, and running the gate before `receipt_for` each failed the new tests.
