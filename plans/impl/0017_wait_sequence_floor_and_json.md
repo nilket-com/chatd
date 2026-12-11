@@ -1,6 +1,6 @@
 # Implementation plan 0017: Sequence floor, new-only mode, JSON output and reconnect resilience for `chatctl wait`
 
-Status: Draft
+Status: Implemented
 
 Paired ADR: ../adr/0017_wait_sequence_floor_and_json.md.
 
@@ -47,3 +47,19 @@ Paired ADR: ../adr/0017_wait_sequence_floor_and_json.md.
 5. **Verification.**
    - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and
      `python3 -B ci/commit_subjects.py`.
+
+## Results
+
+Added `--since <SEQ>` (non-negative `i64`, strictly greater `seq > SEQ`), `--new-only` (mutually
+exclusive with `--since`, pinning the first `SnapshotBegin.head_seq` across reconnects),
+`Announce::Json` (compact one-line `MessageView` JSON when `--json` is passed without `--full`),
+and `connected_once`-gated reconnect retries for one-shot `chatctl wait` in `src/bin/chatctl.rs`.
+Updated `README.md` and added unit tests in `src/bin/chatctl.rs` plus end-to-end tests in
+`tests/broker.rs`.
+
+Verification on `slim`:
+- `cargo fmt --check`: PASS.
+- `cargo clippy --locked --all-targets -- -D warnings`: PASS.
+- `cargo test --locked`: PASS (72 lib, 10 `chatctl` unit, 118 `broker`, 12 `bulk`, 2 `commit_history`,
+  6 `current`, 5 `formatting`, 34 `graphs`, 6 `health`).
+- `python3 -B ci/commit_subjects.py`: PASS.

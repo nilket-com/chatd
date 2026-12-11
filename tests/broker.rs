@@ -3250,3 +3250,135 @@ fn completed_turn_releases_minimum_interval_in_live_adapter() {
 	wait_for("second push released by completed turn", Duration::from_secs(5), || attempts(&e, &second) == vec!["submitted"]);
 	let _ = std::fs::remove_dir_all(&sessions);
 }
+
+// ---- plan 0017: wait --since, --new-only, --json, reconnect resilience ----
+
+#[test]
+fn wait_since_skips_backlog_including_held_context_and_delivers_after_seq() {
+	let mut e = Env::standard();
+	e.start();
+	let old_info = e.send("codex", "claude", "c", Kind::Info, "old-info", "old info");
+	let old_req = e.send("codex", "claude", "c", Kind::Request, "old-req", "old req");
+	let cutoff = e.status(Some("claude")).head_seq;
+
+	// Nothing strictly after cutoff exists yet: times out without touching the old backlog.
+	let out = e.cli(&["wait", "--as", "claude", "--since", &cutoff.to_string(), "--full", "--take", "--timeout", "1"], None);
+	assert_eq!(code(&out), 6);
+	assert!(stdout(&out).is_empty());
+	assert_eq!(
+		e.status(Some("claude")).unacknowledged.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+		vec![old_info.clone(), old_req.clone()]
+	);
+
+	// New messages stored before wait connects are delivered from the snapshot; older ones stay
+	// excluded from both selection and held context.
+	let new_info = e.send("codex", "claude", "c", Kind::Info, "new-info", "new info");
+	let new_req = e.send("codex", "claude", "c", Kind::Request, "new-req", "new req");
+	let out = e.cli(
+		&["wait", "--as", "claude", "--since", &cutoff.to_string(), "--wake-on", "request", "--full", "--take", "--timeout", "5"],
+		None,
+	);
+	assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+	assert_eq!(json_message_ids(&out), vec![new_req.clone(), new_info.clone()]);
+	// Only the newly announced messages were acknowledged; old backlog stays untouched.
+	assert_eq!(
+		e.status(Some("claude")).unacknowledged.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+		vec![old_info.clone(), old_req.clone()]
+	);
+
+	// Live delivery strictly after the latest head seq.
+	let head = e.status(Some("claude")).head_seq;
+	let mut cmd = Command::new(CLI);
+	e.envs(&mut cmd);
+	let child = cmd
+		.args(["wait", "--as", "claude", "--since", &head.to_string(), "--timeout", "10"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	wait_for("watcher attached", Duration::from_secs(5), || e.status(Some("claude")).watchers.len() == 1);
+	let live = e.send("codex", "claude", "c", Kind::Request, "live-req", "hello live");
+	let out = child.wait_with_output().unwrap();
+	assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+	assert!(stdout(&out).contains(&live));
+	assert_eq!(e.status(Some("claude")).unacknowledged.into_iter().map(|m| m.id).collect::<Vec<_>>(), vec![old_info, old_req, live]);
+}
+
+#[test]
+fn wait_new_only_skips_backlog_and_survives_daemon_restart_without_gap() {
+	let mut e = Env::standard();
+	// Down daemon at initial start still fails fast with exit 3.
+	let t0 = Instant::now();
+	let down = e.cli(&["wait", "--as", "claude", "--new-only", "--timeout", "10"], None);
+	assert_eq!(code(&down), 3);
+	assert!(t0.elapsed() < Duration::from_secs(3));
+
+	e.start();
+	let old_info = e.send("codex", "claude", "c", Kind::Info, "old-info", "old backlog info");
+	let old_req = e.send("codex", "claude", "c", Kind::Request, "old-req", "old backlog req");
+
+	let mut cmd = Command::new(CLI);
+	e.envs(&mut cmd);
+	let child = cmd
+		.args(["wait", "--as", "claude", "--new-only", "--json", "--timeout", "15"])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+		.unwrap();
+	wait_for("new-only watcher attached", Duration::from_secs(5), || e.status(Some("claude")).watchers.len() == 1);
+
+	// Restart chatd while the one-shot wait is connected, then store a message immediately on the
+	// restarted daemon (may land before wait reconnects, exercising reconnect snapshot replay with
+	// the preserved initial floor).
+	e.term();
+	std::thread::sleep(Duration::from_millis(300));
+	e.start();
+	let after_restart = e.send("codex", "claude", "c", Kind::Request, "after-restart", "arrived across restart");
+
+	let out = child.wait_with_output().unwrap();
+	assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+	let out_text = stdout(&out);
+	let lines: Vec<&str> = out_text.lines().collect();
+	assert_eq!(lines.len(), 1, "expected 1 JSON line, got: {:?}", lines);
+	let msg: chatd::proto::MessageView = serde_json::from_str(lines[0]).expect("valid MessageView JSON");
+	assert_eq!(msg.id, after_restart);
+	assert_eq!(msg.sender, "codex");
+	assert_eq!(msg.recipient, "claude");
+	assert_eq!(msg.conversation, "c");
+	assert_eq!(msg.kind, Kind::Request);
+	assert_eq!(msg.body, None);
+	assert_eq!(
+		e.status(Some("claude")).unacknowledged.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+		vec![old_info, old_req, after_restart]
+	);
+}
+
+#[test]
+fn wait_json_emits_compact_message_view_and_full_preserves_full_line() {
+	let mut e = Env::standard();
+	e.start();
+	let first = e.send("codex", "claude", "c", Kind::Request, "json-snap", "body text");
+
+	// --json without --full emits compact MessageView JSON without fetching body or acknowledging.
+	let out = e.cli(&["wait", "--as", "claude", "--json", "--timeout", "5"], None);
+	assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+	let out_text = stdout(&out);
+	let lines: Vec<&str> = out_text.lines().collect();
+	assert_eq!(lines.len(), 1);
+	let msg: chatd::proto::MessageView = serde_json::from_str(lines[0]).expect("valid MessageView JSON");
+	assert_eq!(msg.id, first);
+	assert_eq!(msg.summary, "body text");
+	assert_eq!(msg.body, None);
+	assert_eq!(e.status(Some("claude")).unacknowledged.len(), 1);
+
+	// --full with --json keeps FullLine JSON shape (includes body and truncated).
+	let out = e.cli(&["wait", "--as", "claude", "--full", "--json", "--timeout", "5"], None);
+	assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+	let v: serde_json::Value = serde_json::from_str(stdout(&out).trim()).expect("valid FullLine JSON");
+	assert_eq!(v["id"], first);
+	assert_eq!(v["from"], "codex");
+	assert_eq!(v["truncated"], false);
+	assert_eq!(v["body"], "body text");
+}

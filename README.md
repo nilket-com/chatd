@@ -556,12 +556,23 @@ connection deduplication state can grow with the backlog; only held candidates a
 are capped. Reconnects rebuild that state and may replay unacknowledged messages.
 
 With `--full`, stdout remains one JSON message per line; diagnostics and overflow warnings go to
-stderr. `--take` acknowledges each message only after its whole body is written and flushed.
+stderr. Passing `--json` without `--full` emits one compact `MessageView` JSON line per message
+(without fetching the body or acknowledging). `--take` acknowledges each message only after its whole body is written and flushed.
 The default `--max-line` is **480 bytes**, so a long body has `truncated: true` and stays
 unacknowledged. Fetch it with `chatctl take --as X --id ID`, or choose a larger `--max-line` that your
 consumer supports. Otherwise a re-armed one-shot wait can repeatedly return the same truncated
 trigger. A write failure can leave a partially emitted batch: earlier whole messages may already
 be acknowledged; later ones are not. Acknowledgement proves CLI output, not that the agent read it.
+
+To skip an existing unacknowledged backlog without acknowledging it:
+- `--since SEQ` ignores any message with `seq <= SEQ` (matching `chatctl log --since`) across both
+  snapshot pages and live events, so skipped messages are never printed, held as context, or
+  acknowledged, while messages with `seq > SEQ` stored before `wait` connected are still delivered.
+- `--new-only` (mutually exclusive with `--since`) captures the initial `SnapshotBegin` `head_seq`
+  as its floor, skipping the pre-existing backlog on connect and preserving that floor across
+  reconnects so messages stored during a daemon restart are not lost.
+- Once connected, even a one-shot `wait` retries transient daemon disconnects/restarts within its
+  remaining `--timeout` deadline (starting when the daemon is down still fails fast with exit 3).
 
 Exit 0 means a one-shot batch completed; exit 6 means timeout, which may occur after partial output;
 exit 7 means an exclusive watch overlapped another watcher; exit 8 means `send` or `reply` was

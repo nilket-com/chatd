@@ -162,6 +162,15 @@ enum Cmd {
 		/// Without it nothing is acknowledged and a reconnect replays unacknowledged messages.
 		#[arg(long, requires = "full")]
 		take: bool,
+		/// Ignore unacknowledged messages with seq <= SEQ (matches `log --since` strictly-greater
+		/// semantics). Skipped messages are never printed, held as context, or acknowledged.
+		#[arg(long, value_parser = clap::value_parser!(i64).range(0..), conflicts_with = "new_only")]
+		since: Option<i64>,
+		/// Skip the initial unacknowledged backlog and wait only for messages stored after the
+		/// first snapshot boundary. On reconnect, the initial boundary is preserved so messages
+		/// stored during a disconnect are still delivered.
+		#[arg(long, conflicts_with = "since")]
+		new_only: bool,
 		/// With --full: the longest line to print, in bytes. Claude Code's Monitor shows 500 characters per
 		/// event and cuts the rest, hence the default.
 		#[arg(long, requires = "full", default_value_t = 480, value_parser = clap::value_parser!(u32).range(300..=65536))]
@@ -498,10 +507,11 @@ fn emit(line: &str) {
 	let _ = out.flush();
 }
 
-/// How `wait` reports a message: the notification line, or the whole message as one JSON line.
+/// How `wait` reports a message: notification line, compact MessageView JSON line, or full body JSON line.
 #[derive(Clone, Copy)]
 enum Announce {
 	Line,
+	Json,
 	Full { take: bool, max_line: usize },
 }
 
@@ -592,8 +602,13 @@ fn fetch(who: &str, id: &str) -> Result<MessageView, String> {
 /// lost after the commit) is reported and the message may replay: delivery is at-least-once.
 fn announce(who: &str, m: &MessageView, mode: Announce) -> Option<ExitCode> {
 	let Announce::Full { take, max_line } = mode else {
+		let line = match mode {
+			Announce::Line => text::notification(m, who, now_ms()),
+			Announce::Json => serde_json::to_string(m).unwrap_or_default(),
+			Announce::Full { .. } => unreachable!(),
+		};
 		let mut out = io::stdout().lock();
-		return match writeln!(out, "{}", text::notification(m, who, now_ms())).and_then(|()| out.flush()) {
+		return match writeln!(out, "{line}").and_then(|()| out.flush()) {
 			Ok(()) => None,
 			Err(e) => {
 				eprintln!("chatctl: could not write the message ({e}); not acknowledged");
@@ -751,7 +766,17 @@ fn announce_context(
 	announce_before_deadline(&held.batch(selected), || left(deadline).is_zero(), |m| announce(who, m, mode))
 }
 
+/// True when a message at `seq` is below the active sequence floor (or `--new-only` has not yet
+/// observed the initial `SnapshotBegin.head_seq`).
+fn skipped_by_floor(seq: i64, floor: Option<i64>, new_only: bool) -> bool {
+	match floor {
+		Some(f) => seq <= f,
+		None => new_only,
+	}
+}
+
 /// Reconnect within the absolute deadline; only --full --take acknowledges complete output.
+#[allow(clippy::too_many_arguments)]
 fn wait(
 	who: &str,
 	conversation: Option<String>,
@@ -760,11 +785,14 @@ fn wait(
 	exclusive: bool,
 	mode: Announce,
 	wake_on: Option<WakeKinds>,
+	since: Option<i64>,
+	new_only: bool,
 ) -> ExitCode {
 	let filtered = wake_on.filter(|k| k.0.len() != Kind::ALL.len());
 	let mut warned = false;
 	let deadline = wait_seconds(timeout, follow).map(|n| Instant::now() + Duration::from_secs(n));
-	let mut printed_any = false;
+	let mut connected_once = false;
+	let mut floor = since;
 	loop {
 		let remaining = left(deadline);
 		if remaining.is_zero() {
@@ -772,7 +800,7 @@ fn wait(
 		}
 		let mut c = match Client::connect(&paths::socket_path(), Some(remaining.min(Duration::from_secs(35)))) {
 			Ok(c) => c,
-			Err(ClientError::Unavailable(e)) if printed_any || follow => {
+			Err(ClientError::Unavailable(e)) if connected_once || follow => {
 				eprintln!("chatctl: chatd unreachable ({e}); retrying");
 				std::thread::sleep(Duration::from_secs(1).min(remaining));
 				continue;
@@ -797,9 +825,13 @@ fn wait(
 			}
 			let _ = c.set_read_timeout(Some(remaining.min(Duration::from_secs(35))));
 			match c.recv() {
-				Ok(Response::SnapshotBegin { resynchronized, other_watchers, .. }) => {
+				Ok(Response::SnapshotBegin { head_seq, resynchronized, other_watchers, .. }) => {
 					if let Some(code) = check_watchers(who, other_watchers, exclusive, &mut warned) {
 						return code;
+					}
+					connected_once = true;
+					if new_only && floor.is_none() {
+						floor = Some(head_seq);
 					}
 					if let Some(r) = resynchronized {
 						eprintln!(
@@ -809,7 +841,7 @@ fn wait(
 				}
 				Ok(Response::SnapshotPage { unacknowledged }) => {
 					for m in unacknowledged {
-						if !emitted.insert(m.id.clone()) {
+						if skipped_by_floor(m.seq, floor, new_only) || !emitted.insert(m.id.clone()) {
 							continue;
 						}
 						if let Some(kinds) = &filtered {
@@ -824,7 +856,6 @@ fn wait(
 							if let Some(code) = announce_before_deadline(&[m], || left(deadline).is_zero(), |m| announce(who, m, mode)) {
 								return code;
 							}
-							printed_any = true;
 							if !follow {
 								return ExitCode::SUCCESS;
 							}
@@ -836,7 +867,6 @@ fn wait(
 						if let Some(code) = announce_context(who, m, &mut held, mode, deadline) {
 							return code;
 						}
-						printed_any = true;
 						if !follow {
 							return ExitCode::SUCCESS;
 						}
@@ -844,6 +874,7 @@ fn wait(
 				}
 				Ok(Response::Event { event, .. }) => {
 					if let Some(m) = view_from_event(&event, who)
+						&& !skipped_by_floor(m.seq, floor, new_only)
 						&& emitted.insert(m.id.clone())
 					{
 						if filtered.as_ref().is_some_and(|kinds| !kinds.0.contains(&m.kind)) {
@@ -853,7 +884,6 @@ fn wait(
 						if let Some(code) = announce_context(who, m, &mut held, mode, deadline) {
 							return code;
 						}
-						printed_any = true;
 						if !follow {
 							return ExitCode::SUCCESS;
 						}
@@ -1096,9 +1126,15 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				println!("acknowledged {} (already {})", acknowledged.len(), already.len());
 			}
 		}
-		Cmd::Wait { who, conversation, timeout, follow, exclusive, full, take, max_line, wake_on } => {
-			let mode = if full { Announce::Full { take, max_line: max_line as usize } } else { Announce::Line };
-			return match wait(&who, conversation, timeout, follow, exclusive, mode, wake_on) {
+		Cmd::Wait { who, conversation, timeout, follow, exclusive, full, take, since, new_only, max_line, wake_on } => {
+			let mode = if full {
+				Announce::Full { take, max_line: max_line as usize }
+			} else if json {
+				Announce::Json
+			} else {
+				Announce::Line
+			};
+			return match wait(&who, conversation, timeout, follow, exclusive, mode, wake_on, since, new_only) {
 				c if c == ExitCode::SUCCESS => Ok(()),
 				c => Err(c),
 			};
@@ -1476,8 +1512,9 @@ fn bulk_command(selection: BulkSpec, revision: Option<String>, json: bool) -> Re
 
 #[cfg(test)]
 mod tests {
-	use super::{EXIT_TIMEOUT, announce_before_deadline, check_watchers, cut, fit, wait_seconds};
+	use super::{Cli, EXIT_TIMEOUT, announce_before_deadline, check_watchers, cut, fit, skipped_by_floor, wait_seconds};
 	use chatd::proto::{Kind, MessageView};
+	use clap::Parser;
 	use std::process::ExitCode;
 
 	fn view(summary: &str) -> MessageView {
@@ -1592,5 +1629,25 @@ mod tests {
 		);
 		assert_eq!(result, Some(ExitCode::FAILURE));
 		assert_eq!(written.get(), 2, "no later announcement after the context write fails");
+	}
+
+	#[test]
+	fn skipped_by_floor_respects_strict_bound_and_new_only_before_snapshot() {
+		assert!(!skipped_by_floor(1, None, false));
+		assert!(skipped_by_floor(1, None, true), "new-only skips before SnapshotBegin sets floor");
+		assert!(skipped_by_floor(9, Some(10), false));
+		assert!(skipped_by_floor(10, Some(10), false));
+		assert!(!skipped_by_floor(11, Some(10), false));
+		assert!(skipped_by_floor(10, Some(10), true));
+		assert!(!skipped_by_floor(11, Some(10), true));
+	}
+
+	#[test]
+	fn wait_cli_validates_since_and_new_only_conflicts() {
+		assert!(Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--since", "0"]).is_ok());
+		assert!(Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--since", "42", "--json"]).is_ok());
+		assert!(Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--new-only"]).is_ok());
+		assert!(Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--since", "-1"]).is_err());
+		assert!(Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--since", "10", "--new-only"]).is_err());
 	}
 }
