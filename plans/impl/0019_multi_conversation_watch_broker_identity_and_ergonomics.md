@@ -1,6 +1,6 @@
 # Implementation plan 0019: Multi-conversation watch, health wake, remote visitor watch, and broker identity
 
-Status: Accepted
+Status: Implemented
 
 Paired ADR: ../adr/0019_multi_conversation_watch_broker_identity_and_ergonomics.md.
 
@@ -100,3 +100,16 @@ Paired ADR: ../adr/0019_multi_conversation_watch_broker_identity_and_ergonomics.
    - `cargo test --locked`
    - `cargo build --locked --release`
    - `python3 -B ci/commit_subjects.py`
+
+## Results
+
+- Implemented `Request::WatchSet`, `broker_name`, `parse_conversations`, `is_selected` (exact
+  `--no-health` and default health-always-wakes semantics), `watch --include-health`, old-daemon
+  `watch_set` upgrade diagnostic, fresh-vs-duplicate non-waking receipt wording, `README.md`
+  standing remote visitor watch guidance, and `/home/user` cleanup (`src/proto.rs`, `src/store.rs`,
+  `src/server.rs`, `src/bin/chatctl.rs`, `src/health.rs`, `src/gate.rs`, `README.md`).
+- Added unit tests in `src/server.rs` and `src/bin/chatctl.rs`, integration tests in
+  `tests/watch_set.rs`, and updated `tests/broker.rs` (`exclusivity_only_counts_overlapping_filters`)
+  for ADR 0019's default `"health"` overlap on filtered home waiters.
+- Verified cleanly with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked`, `cargo build --locked --release`, and `python3 -B ci/commit_subjects.py`.

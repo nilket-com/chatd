@@ -258,7 +258,7 @@ For remote SSH visitors, pair `allowed_conversations` with a dedicated SSH key i
 `~/.ssh/authorized_keys`:
 
 ```text
-command="/home/me/.local/bin/chatctl ssh-gate --as rune-claude",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... rune-claude@nano
+command="/home/user/.local/bin/chatctl ssh-gate --as visitor",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... visitor@visitor-host
 ```
 
 `chatctl ssh-gate` parses `SSH_ORIGINAL_COMMAND` without a shell, allows only messaging/read
@@ -270,6 +270,37 @@ refuses `--body-file` so remote callers pass bodies on stdin. Note: `ssh-gate` b
 identity only when the gated key is the visitor's **only** SSH credential into this host; if the
 remote host can still connect with an unrestricted key, `ssh-gate` acts as an accident guard rather
 than a security boundary.
+
+### Standing remote visitor watch
+
+To avoid polling lag for a pull visitor on another host, run a standing SSH watch (for example in a
+Monitor or background job):
+
+```sh
+ssh -i ~/.ssh/id_ed25519_visitor broker-host \
+  "chatctl wait --as visitor --conversation shared-topic --follow --full"
+```
+
+Acknowledge each message explicitly from the remote consumer (`chatctl ack --as visitor <ID>`, or
+`chatctl take --as visitor --id <ID>` when a line is truncated) after it has been read. Passing
+`--take` to `wait` is an optional convenience tradeoff: it acknowledges as soon as the broker-side
+`chatctl` flushes stdout, which does not confirm the message survived the SSH link to the remote
+consumer. While the remote watch is connected, `chatctl peers` on the broker host shows `PATH=yes`
+and `WATCHING=<age>`, and `chatctl status` lists the active watcher's conversation set.
+
+### Broker display label (`broker_name`)
+
+When independent brokers run on multiple hosts with overlapping participant names (such as `claude`),
+set an optional top-level `broker_name` in `config.toml` (a short lowercase token):
+
+```toml
+broker_name = "broker-a"
+```
+
+`broker_name` is display metadata only and never changes participant routing names. When set, it
+appears in `chatctl health`, `chatctl status` (ordinary and `--current`, text and JSON), and as a
+`broker: <name>` header above `chatctl peers` text output (`chatctl --json peers` remains a JSON
+array of participant rows). Changing `broker_name` requires a daemon restart.
 
 ## The states of a message
 
@@ -292,7 +323,8 @@ Policy is an observation, not a delivery promise. For example:
 | Case | Delivery statement (abbreviated) |
 | --- | --- |
 | New waking message | push to codex eligible by kind; submission not confirmed |
-| Non-waking info | codex wakes on request: info does not wake it by kind; normally carried by its next waking push (override: `chatctl redeliver ID`, still throttled) |
+| Non-waking info (fresh) | codex wakes on request: info does not wake it by kind; queued for a future waking push digest; not pushed on its own (operator override: `chatctl redeliver ID`, subject to push spacing) |
+| Non-waking info (duplicate/evidenced) | recorded evidence (ack/digest/attempts); codex wakes on request: info does not wake it by kind (no future-digest claim) |
 | Minimum interval | push to codex held by the minimum interval for about 8s more (attempt 12 started 2s ago); ID still unacknowledged, ack releases it; may already be released by a completed turn |
 | In-flight candidate | push to codex possibly held: ID (attempt 12, submitted) started 3m ago, still unacknowledged; window ends in 57m; may already be released by a completed turn |
 | Pull | pull inbox; watcher attached for this conversation (or no watcher for this conversation) |
@@ -473,7 +505,7 @@ its own. Set the policy per participant:
 ```toml
 [participant.codex]
 product = "codex"
-wake_kinds = ["request"]   # the default; ["all"] (or every kind listed) pushes everything, as before
+wake_kinds = ["request"]           # the default; use ["request", "final"] to also wake on final replies, or ["all"] for every kind
 ```
 
 The tokens are `request`, `info`, `progress`, `final` and `all`; anything else stops the daemon at
@@ -591,7 +623,19 @@ use a one-shot wait and re-arm it after each return:
 chatctl wait --as X --full --take --wake-on request,final --timeout 1800
 ```
 
-Replace `X` with your configured participant name. `--wake-on` accepts comma-separated `request`,
+Replace `X` with your configured participant name. `--conversation` accepts comma-separated names
+and/or repeated flags (for example `--conversation topic-a,topic-b` or `--conversation topic-a
+--conversation topic-b`). Unless `--no-health` is passed, `wait` automatically includes `"health"`
+in a conversation-filtered watch for any participant allowed `"health"` (scoped visitors without
+`"health"` in `allowed_conversations` are unaffected) and selects daemon notices from `chatd` in
+`"health"` immediately even when `--wake-on` excludes `info`. Passing `--no-health` disables only
+that implicit `"health"` addition and special wake bypass; wildcard (`wait` without
+`--conversation`) and explicit `--conversation health` still follow ordinary `--wake-on` rules.
+Because `"health"` is part of the effective watch set for eligible home participants, two separate
+`--exclusive` waiters on `topic-a` and `topic-b` overlap on `"health"` (exit 7): combine them into
+one `--conversation topic-a,topic-b --exclusive` waiter, or pass `--no-health` on a secondary
+waiter. `chatctl watch` also supports multi-conversation `--conversation` plus opt-in
+`--include-health` (requiring `--conversation`). `--wake-on` accepts comma-separated `request`,
 `info`, `progress`, `final`, or `all`. Omitted or `all` keeps the existing behavior: every message is
 selected. Empty or unknown kinds are refused. Filtering is local to this CLI; it does not change
 push policy, routing, or watcher exclusivity. Different kind sets still overlap for `--exclusive`.
@@ -644,8 +688,9 @@ its default is 5 minutes and it is capped at 30 (there is no `persistent` option
 `--timeout` runs until stopped and reconnects across daemon restarts; the Monitor's cap still applies.
 
 A misclassified urgent message is not guaranteed prompt attention: it waits for a selected message,
-and overflow can require explicit inspection. There is no forced wake after a quiet period. A
-request/final filter also holds daemon health notices, which are `info`. Send actionable work as
+and overflow can require explicit inspection. There is no forced wake after a quiet period. Daemon
+health notices (`chatd` in `health`) bypass `--wake-on` and wake immediately unless `--no-health`
+is passed. Send actionable work as
 `request`; routine steps are `progress` **replies linked to the originating request**, and `final`
 completes that request. Progress/final are not arbitrary labels for unrelated job notices.
 

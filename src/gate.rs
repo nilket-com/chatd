@@ -371,7 +371,7 @@ mod tests {
 		);
 		assert_eq!(validate_and_rewrite("rune-claude", "chatctl peers").unwrap(), vec!["peers", "--as", "rune-claude"]);
 		assert_eq!(
-			validate_and_rewrite("rune-claude", "/home/me/.local/bin/chatctl wait --follow --conversation strix").unwrap(),
+			validate_and_rewrite("rune-claude", "/home/user/.local/bin/chatctl wait --follow --conversation strix").unwrap(),
 			vec!["wait", "--as", "rune-claude", "--follow", "--conversation", "strix"]
 		);
 

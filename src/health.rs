@@ -858,10 +858,10 @@ mod tests {
 		let open = StallOpen { count: 2, oldest_created_at_ms: Some(1_000), oldest_id: Some("01a2-secret-req-id".into()) };
 		let unreadable = HealthView {
 			state: HealthState::Unknown,
-			detail: Some("unreadable: /home/me/.codex/sessions/secret.jsonl".into()),
+			detail: Some("unreadable: /home/user/.codex/sessions/secret.jsonl".into()),
 			since_ms: 5_000,
 			checked_at_ms: 10_000,
-			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log: Some("/home/user/.codex/sessions/secret.jsonl".into()),
 			log_modified_ms: Some(4_000),
 		};
 		let prev_unreadable = Record { state: HealthState::Unknown, detail: unreadable.detail.clone() };
@@ -870,7 +870,7 @@ mod tests {
 			detail: None,
 			since_ms: 20_000,
 			checked_at_ms: 20_000,
-			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log: Some("/home/user/.codex/sessions/secret.jsonl".into()),
 			log_modified_ms: Some(4_000),
 		};
 		let rs = scoped_summary("codex", &unreadable, None);
@@ -887,11 +887,11 @@ mod tests {
 			detail: None,
 			since_ms: 5_000,
 			checked_at_ms: 10_000,
-			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log: Some("/home/user/.codex/sessions/secret.jsonl".into()),
 			log_modified_ms: Some(4_000),
 		};
 		let hb = body("codex", &stalled, None, &open, &cfg);
-		assert!(hb.contains("log: /home/me/.codex/sessions/secret.jsonl"), "{hb}");
+		assert!(hb.contains("log: /home/user/.codex/sessions/secret.jsonl"), "{hb}");
 		assert!(hb.contains("open requests addressed to codex (window 24h, unannotated): 2"), "{hb}");
 		assert!(hb.contains("oldest open request: 01a2-secret-req-id"), "{hb}");
 		let sb = scoped_body("codex", &stalled, None, &cfg);

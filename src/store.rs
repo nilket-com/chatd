@@ -814,6 +814,7 @@ impl Store {
 		))?;
 		let attempts = stmt.query_map(params_from_iter(apvals), attempt_row)?.collect::<std::result::Result<_, _>>()?;
 		Ok(StatusView {
+			broker_name: None,
 			participants: None,
 			store_id: self.store_id()?,
 			head_seq: self.head_seq()?,
@@ -1050,7 +1051,7 @@ impl Store {
 			});
 		}
 		let next_after = if more { rows.last().map(|r| format!("{snapshot}:{}", r.activity_seq)) } else { None };
-		Ok(CurrentView { endpoints: self.endpoints()?, rows, total, next_after, snapshot_seq: snapshot })
+		Ok(CurrentView { broker_name: None, endpoints: self.endpoints()?, rows, total, next_after, snapshot_seq: snapshot })
 	}
 
 	pub fn endpoints(&self) -> Result<Vec<EndpointView>> {

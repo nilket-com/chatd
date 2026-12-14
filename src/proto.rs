@@ -223,6 +223,17 @@ pub enum Request {
 		#[serde(default)]
 		exclusive: bool,
 	},
+	/// Multi-conversation / health-inclusive watch. Old daemons reject this fail-closed rather than
+	/// silently widening a watch to `*` or dropping `health`.
+	WatchSet {
+		as_: String,
+		conversations: Vec<String>,
+		#[serde(default)]
+		include_health: bool,
+		resume_token: Option<String>,
+		#[serde(default)]
+		exclusive: bool,
+	},
 	Backup {
 		path: String,
 	},
@@ -379,6 +390,8 @@ pub struct CurrentLine {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurrentView {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub broker_name: Option<String>,
 	pub endpoints: Vec<EndpointView>,
 	pub rows: Vec<CurrentLine>,
 	pub total: i64,
@@ -402,6 +415,8 @@ pub struct StatusLine {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusView {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub broker_name: Option<String>,
 	pub store_id: String,
 	pub head_seq: i64,
 	/// Messages for the filtered participant(s) not yet acknowledged by their recipient (one page).
@@ -567,6 +582,8 @@ pub enum Response {
 		head_seq: i64,
 		schema_version: i64,
 		pid: u32,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		broker_name: Option<String>,
 	},
 	Stored(Receipt),
 	Message(MessageView),

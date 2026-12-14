@@ -83,6 +83,10 @@ pub struct Config {
 	/// scoped participant explicitly listing `"health"`), excluding the subject itself.
 	#[serde(default)]
 	pub health_audience: Option<Vec<String>>,
+	/// Optional short display label identifying this broker across hosts (e.g. `"slim"`). Display
+	/// metadata only; never changes participant routing names.
+	#[serde(default)]
+	pub broker_name: Option<String>,
 	/// Where Codex keeps its session logs; default `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
 	#[serde(default)]
 	pub codex_sessions_dir: Option<PathBuf>,
@@ -146,6 +150,7 @@ impl Default for Config {
 			health_stall_ms: default_health_stall_ms(),
 			health_stall_window_ms: default_health_stall_window_ms(),
 			health_audience: None,
+			broker_name: None,
 			codex_sessions_dir: None,
 		}
 	}
@@ -334,6 +339,11 @@ impl Config {
 					return Err(format!("health_audience: participant {p:?} is not allowed in conversation {HEALTH_CONVERSATION:?}"));
 				}
 			}
+		}
+		if let Some(name) = &self.broker_name
+			&& !valid_token(name)
+		{
+			return Err(format!("broker_name = {name:?} must be a short lowercase token (a-z, 0-9, '-' and '_', at most 32)"));
 		}
 		if self.health_stall_window_ms > 0 {
 			let min_window = if self.health_interval_ms > 0 {
@@ -627,6 +637,9 @@ fn handle(shared: &Arc<Shared>, stream: UnixStream) -> io::Result<()> {
 		if let Request::Watch { as_, conversation, resume_token, exclusive } = frame.req {
 			return watch(shared, &stream, &mut writer, &as_, conversation.as_deref(), resume_token.as_deref(), exclusive);
 		}
+		if let Request::WatchSet { as_, conversations, include_health, resume_token, exclusive } = frame.req {
+			return watch_set(shared, &stream, &mut writer, &as_, &conversations, include_health, resume_token.as_deref(), exclusive);
+		}
 		let resp = dispatch(shared, frame.req);
 		send(&mut writer, resp)?;
 	}
@@ -733,8 +746,10 @@ fn receipt_delivery(shared: &Shared, store: &Store, sender: &str, id: &str, dupl
 				let fresh = !duplicate && no_delivery_evidence && evidence.retirement.is_none();
 				if !*is_wake_kind {
 					facts.push(format!("{recipient} wakes on {kinds}: {} does not wake it by kind", m.kind.as_str()));
-					if evidence.retirement.is_none() {
-						facts.push(format!("normally carried by its next waking push (override: chatctl redeliver {id}, still throttled)"));
+					if fresh {
+						facts.push(format!(
+							"queued for a future waking push digest; not pushed on its own (operator override: chatctl redeliver {id}, subject to push spacing)"
+						));
 					}
 				} else if evidence.retirement.is_some() {
 					facts.push(format!("current kind policy: {recipient} wakes on {kinds}"));
@@ -836,9 +851,13 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 			}
 		}
 		Request::Health => match (store.store_id(), store.head_seq()) {
-			(Ok(id), Ok(head)) => {
-				Response::Health { store_id: id, head_seq: head, schema_version: crate::store::SCHEMA_VERSION, pid: std::process::id() }
-			}
+			(Ok(id), Ok(head)) => Response::Health {
+				store_id: id,
+				head_seq: head,
+				schema_version: crate::store::SCHEMA_VERSION,
+				pid: std::process::id(),
+				broker_name: config.broker_name.clone(),
+			},
 			(Err(e), _) | (_, Err(e)) => err(e),
 		},
 		Request::Send(req) => {
@@ -941,6 +960,7 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 				store
 					.current_scoped(as_.as_deref(), conversation.as_deref(), caller_scope.as_deref(), limit, after, history)
 					.map(|mut v| {
+						v.broker_name = config.broker_name.clone();
 						if caller_scope.is_some() {
 							v.endpoints.clear();
 						}
@@ -1041,6 +1061,7 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 							}
 							s.participants = Some(rows);
 						}
+						s.broker_name = config.broker_name.clone();
 						Response::Status(s)
 					}
 					Err(e) => err(e),
@@ -1123,7 +1144,9 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 		}
 		Request::ImportLegacy { paths, dry_run } => legacy::import(&mut store, &paths, dry_run).map(Response::Legacy).unwrap_or_else(err),
 		Request::ConfigPreview | Request::ConfigApply { .. } => unreachable!(),
-		Request::Watch { .. } => Response::Error { code: ErrorCode::BadRequest, message: "watch is handled by the connection".into() },
+		Request::Watch { .. } | Request::WatchSet { .. } => {
+			Response::Error { code: ErrorCode::BadRequest, message: "watch is handled by the connection".into() }
+		}
 	};
 	let head = if wrote { store.head_seq().ok() } else { None };
 	drop(store);
@@ -1186,11 +1209,6 @@ fn watch<W: io::Write>(
 	token: Option<&str>,
 	exclusive: bool,
 ) -> io::Result<()> {
-	// Each watcher reads through its own connection; the writer is never held while waiting.
-	let mut reader = match Store::open(&shared.db_path) {
-		Ok(s) => s,
-		Err(e) => return send(w, err(e)),
-	};
 	let (known, allowed) = {
 		let _store = shared.store.lock().expect("store lock poisoned");
 		let cfg = shared.config();
@@ -1215,6 +1233,89 @@ fn watch<W: io::Write>(
 		(None, Some(list)) => Some(list.iter().cloned().collect()),
 		(None, None) => None,
 	};
+	watch_with_scope(shared, stream, w, who, conversation, allowed.as_deref(), effective_scope, token, exclusive)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_set<W: io::Write>(
+	shared: &Arc<Shared>,
+	stream: &UnixStream,
+	w: &mut W,
+	who: &str,
+	conversations: &[String],
+	include_health: bool,
+	token: Option<&str>,
+	exclusive: bool,
+) -> io::Result<()> {
+	if who == SYSTEM_SENDER {
+		return send(
+			w,
+			Response::Error {
+				code: ErrorCode::BadRequest,
+				message: format!("{who:?} is reserved for the daemon's own notices; it cannot send, receive or be addressed"),
+			},
+		);
+	}
+	if conversations.is_empty() {
+		return send(w, Response::Error { code: ErrorCode::BadRequest, message: "watch_set requires at least one conversation".into() });
+	}
+	for conv in conversations {
+		if !crate::store::valid_token(conv, crate::proto::MAX_CONVERSATION_LEN) {
+			return send(
+				w,
+				Response::Error {
+					code: ErrorCode::BadRequest,
+					message: format!("conversation {conv:?} must be 1-{} of [A-Za-z0-9-_.:]", crate::proto::MAX_CONVERSATION_LEN),
+				},
+			);
+		}
+	}
+	let (known, allowed, allows_health) = {
+		let _store = shared.store.lock().expect("store lock poisoned");
+		let cfg = shared.config();
+		(cfg.knows(who), cfg.allowed_conversations(who), cfg.allows_conversation(who, HEALTH_CONVERSATION))
+	};
+	if !known {
+		return send(w, Response::Error { code: ErrorCode::UnknownParticipant, message: format!("unknown participant {who:?}") });
+	}
+	if let Some(list) = &allowed {
+		for conv in conversations {
+			if !list.iter().any(|c| c == conv) {
+				return send(
+					w,
+					Response::Error {
+						code: ErrorCode::BadRequest,
+						message: format!("conversation {conv:?} is not allowed for participant {who:?}"),
+					},
+				);
+			}
+		}
+	}
+	let mut effective: BTreeSet<String> = conversations.iter().cloned().collect();
+	if include_health && allows_health {
+		effective.insert(HEALTH_CONVERSATION.to_owned());
+	}
+	let effective_list: Vec<String> = effective.iter().cloned().collect();
+	watch_with_scope(shared, stream, w, who, None, Some(&effective_list), Some(effective), token, exclusive)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_with_scope<W: io::Write>(
+	shared: &Arc<Shared>,
+	stream: &UnixStream,
+	w: &mut W,
+	who: &str,
+	conversation: Option<&str>,
+	sql_scope: Option<&[String]>,
+	effective_scope: Option<BTreeSet<String>>,
+	token: Option<&str>,
+	exclusive: bool,
+) -> io::Result<()> {
+	// Each watcher reads through its own connection; the writer is never held while waiting.
+	let mut reader = match Store::open(&shared.db_path) {
+		Ok(s) => s,
+		Err(e) => return send(w, err(e)),
+	};
 	let display_conv: Option<String> = effective_scope.as_ref().map(|s| s.iter().cloned().collect::<Vec<_>>().join(","));
 	let filter = filter_hash_scoped(who, effective_scope.as_ref());
 	// The snapshot is one read transaction, held while its pages are sent: every page is
@@ -1225,7 +1326,7 @@ fn watch<W: io::Write>(
 		let store_id = reader.store_id()?;
 		let generation = reader.generation()?;
 		let head = reader.head_seq()?;
-		let total = reader.unacknowledged_count_scoped(who, conversation, allowed.as_deref())?;
+		let total = reader.unacknowledged_count_scoped(who, conversation, sql_scope)?;
 		Ok((store_id, generation, head, total))
 	})();
 	let (store_id, generation, head, unacknowledged_total) = match snapshot {
@@ -1303,7 +1404,7 @@ fn watch<W: io::Write>(
 		)?;
 		let (mut after, mut pages) = (0i64, 0u64);
 		loop {
-			let page = match reader.unacknowledged_page_scoped(who, conversation, allowed.as_deref(), after, MAX_PAGE) {
+			let page = match reader.unacknowledged_page_scoped(who, conversation, sql_scope, after, MAX_PAGE) {
 				Ok(p) => p,
 				Err(e) => return send(w, err(e)),
 			};
@@ -1331,7 +1432,7 @@ fn watch<W: io::Write>(
 			}
 			let global = shared.hub.head().max(seen_global);
 			loop {
-				let batch: Vec<EventView> = match reader.events_after_scoped(who, conversation, allowed.as_deref(), last, WATCH_BATCH) {
+				let batch: Vec<EventView> = match reader.events_after_scoped(who, conversation, sql_scope, last, WATCH_BATCH) {
 					Ok(b) => b,
 					Err(e) => return send(w, err(e)),
 				};
@@ -2423,5 +2524,124 @@ allowed_conversations = [\"strix\", \"health\"]
 		refused(refresh_config(&f.shared, Some(&edit_aud)), &["health_audience"]);
 		let edit_win = f.candidate("health_stall_window_ms=0\n[participant.visitor]\nproduct='claude'\nallowed_conversations=['strix']\n");
 		refused(refresh_config(&f.shared, Some(&edit_win)), &["health_stall_window_ms"]);
+	}
+
+	#[test]
+	fn broker_name_validation_normalization_and_refresh_rules() {
+		for bad in ["", "bad space", "bad/slash", "bad.dot"] {
+			let c: Config = toml::from_str(&format!("broker_name = {bad:?}\n")).unwrap();
+			let e = c.validate().unwrap_err();
+			assert!(e.contains("broker_name"), "expected broker_name error for {bad:?}, got {e:?}");
+		}
+		let valid: Config = toml::from_str("broker_name = \"slim-1_lan\"\n").unwrap();
+		valid.validate().unwrap();
+		assert_eq!(valid.broker_name.as_deref(), Some("slim-1_lan"));
+
+		// Normalization distinguishes omitted vs configured broker_name.
+		let omitted = parse("participants=['a']");
+		let named = parse("broker_name='broker-a'\nparticipants=['a']");
+		assert_ne!(config_revision(&omitted), config_revision(&named));
+
+		// ConfigApply refuses changing broker_name (requires restart).
+		let f = Fixture::new();
+		let rev = f.candidate("broker_name = 'broker-a'\n");
+		refused(refresh_config(&f.shared, Some(&rev)), &["broker_name"]);
+	}
+
+	#[test]
+	fn non_waking_push_receipt_fresh_vs_duplicate_after_digest_and_ack() {
+		let dir = std::env::temp_dir().join(format!("chatd-nonwake-{}", uuid::Uuid::new_v4()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let cfg: Config = toml::from_str(
+			"health_interval_ms = 0
+push_min_interval_ms = 0
+push_inflight_ms = 0
+send_rate_per_min = 0
+send_rate_per_hour = 0
+[participant.codex]
+product = 'codex'
+wake_kinds = ['request', 'final']
+",
+		)
+		.unwrap();
+		let (shared, listener) = prepare(cfg, &dir.join("state"), &dir.join("socket"), &dir.join("config")).unwrap();
+		drop(listener);
+		assert!(matches!(
+			dispatch(&shared, Request::EndpointRegister { name: "codex".into(), session: "sess-1".into(), exe: "/bin/true".into() }),
+			Response::Registered(_)
+		));
+
+		let send_info = || {
+			dispatch(
+				&shared,
+				Request::Send(crate::proto::SendReq {
+					from: "claude".into(),
+					to: Some("codex".into()),
+					conversation: Some("c".into()),
+					kind: Kind::Info,
+					reply_to: None,
+					idempotency_key: "nonwake-1".into(),
+					summary: None,
+					body: "fyi".into(),
+				}),
+			)
+		};
+
+		// 1. Fresh non-waking send: explicitly says queued for a future waking push digest and mentions operator override.
+		let Response::Stored(fresh) = send_info() else { panic!() };
+		assert!(!fresh.duplicate);
+		let fresh_text = &fresh.delivery.as_ref().unwrap().text;
+		assert!(fresh_text.contains("queued for a future waking push digest; not pushed on its own"), "got: {fresh_text}");
+		assert!(fresh_text.contains(&format!("chatctl redeliver {}", fresh.id)), "got: {fresh_text}");
+
+		// 2. Duplicate immediately after fresh send: no future-delivery promise.
+		let Response::Stored(dup0) = send_info() else { panic!() };
+		assert!(dup0.duplicate);
+		let dup0_text = &dup0.delivery.as_ref().unwrap().text;
+		assert!(dup0_text.contains("does not wake it by kind"), "got: {dup0_text}");
+		assert!(!dup0_text.contains("queued for a future waking"), "duplicate must not claim queued: {dup0_text}");
+
+		// 3. Deliver via a waking push digest without ack: send a waking request, begin and finish its attempt
+		// with `fresh.id` in `digested`.
+		assert!(matches!(
+			dispatch(
+				&shared,
+				Request::Send(crate::proto::SendReq {
+					from: "claude".into(),
+					to: Some("codex".into()),
+					conversation: Some("c".into()),
+					kind: Kind::Request,
+					reply_to: None,
+					idempotency_key: "wake-1".into(),
+					summary: None,
+					body: "wake up".into(),
+				}),
+			),
+			Response::Stored(_)
+		));
+		{
+			let mut store = shared.store.lock().unwrap();
+			let cfg = shared.config();
+			let due = store.due_deliveries(now_ms(), &|n| cfg.wake_kinds(n)).unwrap();
+			assert_eq!(due.len(), 1);
+			let attempt = store.begin_attempt(&due[0]).unwrap().unwrap();
+			store.finish_attempt(attempt, "submitted", Some(0), None, &[], std::slice::from_ref(&fresh.id)).unwrap();
+		}
+		let Response::Stored(dup_delivered) = send_info() else { panic!() };
+		assert!(dup_delivered.duplicate);
+		let dup_del_text = &dup_delivered.delivery.as_ref().unwrap().text;
+		assert!(dup_del_text.contains("digest"), "got: {dup_del_text}");
+		assert!(dup_del_text.contains("does not wake it by kind"), "got: {dup_del_text}");
+		assert!(!dup_del_text.contains("queued for a future waking"), "delivered duplicate must not claim queued: {dup_del_text}");
+
+		// 4. Ack the message and re-send duplicate: must show acknowledged and no queued/future-delivery promise.
+		assert!(matches!(dispatch(&shared, Request::Ack { as_: "codex".into(), ids: vec![fresh.id.clone()] }), Response::Acked { .. }));
+		let Response::Stored(dup_acked) = send_info() else { panic!() };
+		assert!(dup_acked.duplicate);
+		let dup_ack_text = &dup_acked.delivery.as_ref().unwrap().text;
+		assert!(dup_ack_text.contains("acknowledged"), "got: {dup_ack_text}");
+		assert!(!dup_ack_text.contains("queued for a future waking"), "acked duplicate must not claim queued: {dup_ack_text}");
+
+		let _ = std::fs::remove_dir_all(dir);
 	}
 }

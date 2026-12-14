@@ -1,6 +1,6 @@
 //! chatctl: the chatd command-line client.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 
 use chatd::client::{Client, ClientError};
 use chatd::proto::{BindMode, BulkAction, BulkSpec, ErrorCode, EventView, HealthState, Kind, MessageView, Request, Response, SendReq};
-use chatd::store::now_ms;
+use chatd::store::{HEALTH_CONVERSATION, SYSTEM_SENDER, now_ms};
 use chatd::{gate, journal, paths, pending, text};
 
 const EXIT_UNAVAILABLE: u8 = 3;
@@ -142,8 +142,14 @@ enum Cmd {
 		wake_on: Option<WakeKinds>,
 		#[arg(long = "as", env = "CHATD_AS")]
 		who: String,
+		/// Conversation(s) to watch (comma-separated and/or repeated). Unless `--no-health` is
+		/// passed, eligible participants also receive daemon `health` notices.
 		#[arg(long)]
-		conversation: Option<String>,
+		conversation: Vec<String>,
+		/// Disable implicit `health` addition on conversation-filtered watches and disable the
+		/// special `chatd`/`health` wake bypass of `--wake-on`.
+		#[arg(long)]
+		no_health: bool,
 		/// Seconds; exit status 6 on expiry. Default 1800, or unbounded with --follow (0 also means
 		/// unbounded with --follow).
 		#[arg(long)]
@@ -184,8 +190,12 @@ enum Cmd {
 	Watch {
 		#[arg(long = "as", env = "CHATD_AS")]
 		who: String,
+		/// Conversation(s) to watch (comma-separated and/or repeated).
 		#[arg(long)]
-		conversation: Option<String>,
+		conversation: Vec<String>,
+		/// Also include daemon `health` notices in a conversation-filtered watch (if allowed).
+		#[arg(long, requires = "conversation")]
+		include_health: bool,
 		#[arg(long)]
 		resume_token: Option<String>,
 		#[arg(long, default_value_t = 1800)]
@@ -805,11 +815,57 @@ fn skipped_by_floor(seq: i64, floor: Option<i64>, new_only: bool) -> bool {
 	}
 }
 
+/// Splits comma-separated and/or repeated `--conversation` arguments into a normalized unique list,
+/// rejecting empty segments.
+fn parse_conversations(raw: &[String]) -> Result<Vec<String>, String> {
+	let mut set = BTreeSet::new();
+	for item in raw {
+		for part in item.split(',') {
+			if part.is_empty() {
+				return Err(format!("invalid --conversation value {item:?}: empty conversation name"));
+			}
+			set.insert(part.to_owned());
+		}
+	}
+	Ok(set.into_iter().collect())
+}
+
+fn build_watch_request(
+	who: &str,
+	conversations: &[String],
+	include_health: bool,
+	resume_token: Option<String>,
+	exclusive: bool,
+) -> (Request, bool) {
+	if conversations.is_empty() {
+		(Request::Watch { as_: who.to_string(), conversation: None, resume_token, exclusive }, false)
+	} else if conversations.len() == 1 && !include_health {
+		(Request::Watch { as_: who.to_string(), conversation: Some(conversations[0].clone()), resume_token, exclusive }, false)
+	} else {
+		(Request::WatchSet { as_: who.to_string(), conversations: conversations.to_vec(), include_health, resume_token, exclusive }, true)
+	}
+}
+
+fn is_unknown_watch_set(code: ErrorCode, message: &str) -> bool {
+	code == ErrorCode::BadRequest && message.starts_with("unreadable frame: unknown variant `watch_set`, expected ")
+}
+
+/// Shared wake-selection predicate across snapshot pages and live events (applied after sequence
+/// floor filtering and deduplication). Unless `--no-health` is set, daemon notices from `chatd` in
+/// conversation `health` always select immediately even when `--wake-on` excludes `info`.
+fn is_selected(m: &MessageView, wake_on: Option<&WakeKinds>, no_health: bool) -> bool {
+	if !no_health && m.sender == SYSTEM_SENDER && m.conversation == HEALTH_CONVERSATION {
+		return true;
+	}
+	wake_on.is_none_or(|kinds| kinds.0.contains(&m.kind))
+}
+
 /// Reconnect within the absolute deadline; only --full --take acknowledges complete output.
 #[allow(clippy::too_many_arguments)]
 fn wait(
 	who: &str,
-	conversation: Option<String>,
+	conversations: &[String],
+	no_health: bool,
 	timeout: Option<u64>,
 	follow: bool,
 	exclusive: bool,
@@ -840,7 +896,8 @@ fn wait(
 				return ExitCode::from(EXIT_UNAVAILABLE);
 			}
 		};
-		if let Err(e) = c.send(Request::Watch { as_: who.to_string(), conversation: conversation.clone(), resume_token: None, exclusive }) {
+		let (req, used_watch_set) = build_watch_request(who, conversations, !no_health, None, exclusive);
+		if let Err(e) = c.send(req) {
 			eprintln!("chatctl: {e}");
 			std::thread::sleep(Duration::from_secs(1).min(remaining));
 			continue;
@@ -875,7 +932,7 @@ fn wait(
 							continue;
 						}
 						if let Some(kinds) = &filtered {
-							if kinds.0.contains(&m.kind) {
+							if is_selected(&m, Some(kinds), no_health) {
 								if follow || selected_snapshot.is_empty() {
 									selected_snapshot.push(m);
 								}
@@ -907,7 +964,7 @@ fn wait(
 						&& !skipped_by_floor(m.seq, floor, new_only)
 						&& emitted.insert(m.id.clone())
 					{
-						if filtered.as_ref().is_some_and(|kinds| !kinds.0.contains(&m.kind)) {
+						if !is_selected(&m, filtered.as_ref(), no_health) {
 							held.hold(m);
 							continue;
 						}
@@ -921,6 +978,12 @@ fn wait(
 				}
 				Ok(Response::Heartbeat { .. }) => {}
 				Ok(Response::Error { code, message }) => {
+					if used_watch_set && is_unknown_watch_set(code, &message) {
+						eprintln!(
+							"chatctl: chatd predates multi-conversation/health-inclusive watch; restart chatd on the new binary, or pass --no-health for a single-conversation legacy wait"
+						);
+						return ExitCode::from(EXIT_REFUSED);
+					}
 					eprintln!("chatctl: {code:?}: {message}");
 					return ExitCode::from(match code {
 						ErrorCode::UnknownParticipant | ErrorCode::BadRequest => EXIT_REFUSED,
@@ -948,14 +1011,15 @@ fn wait(
 	ExitCode::from(EXIT_TIMEOUT)
 }
 
-fn watch(who: &str, conversation: Option<String>, token: Option<String>, timeout: u64, exclusive: bool) -> ExitCode {
+fn watch(who: &str, conversations: &[String], include_health: bool, token: Option<String>, timeout: u64, exclusive: bool) -> ExitCode {
 	let mut warned = false;
 	let deadline = Instant::now() + Duration::from_secs(timeout);
 	let mut c = match connect(Some(Duration::from_secs(35))) {
 		Ok(c) => c,
 		Err(code) => return code,
 	};
-	if let Err(e) = c.send(Request::Watch { as_: who.to_string(), conversation, resume_token: token, exclusive }) {
+	let (req, used_watch_set) = build_watch_request(who, conversations, include_health, token, exclusive);
+	if let Err(e) = c.send(req) {
 		eprintln!("chatctl: {e}");
 		return ExitCode::from(EXIT_UNAVAILABLE);
 	}
@@ -967,6 +1031,10 @@ fn watch(who: &str, conversation: Option<String>, token: Option<String>, timeout
 		let _ = c.set_read_timeout(Some(remaining.min(Duration::from_secs(35))));
 		match c.recv() {
 			Ok(Response::Error { code, message }) => {
+				if used_watch_set && is_unknown_watch_set(code, &message) {
+					eprintln!("chatctl: chatd predates multi-conversation/health-inclusive watch; restart chatd on the new binary");
+					return ExitCode::from(EXIT_REFUSED);
+				}
 				eprintln!("chatctl: {code:?}: {message}");
 				return ExitCode::from(if code == ErrorCode::Conflict && exclusive { EXIT_WATCHED } else { EXIT_REFUSED });
 			}
@@ -1166,7 +1234,11 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				println!("acknowledged {} (already {})", acknowledged.len(), already.len());
 			}
 		}
-		Cmd::Wait { who, conversation, timeout, follow, exclusive, full, take, since, new_only, max_line, wake_on } => {
+		Cmd::Wait { who, conversation, no_health, timeout, follow, exclusive, full, take, since, new_only, max_line, wake_on } => {
+			let conversations = parse_conversations(&conversation).map_err(|e| {
+				eprintln!("chatctl: {e}");
+				ExitCode::from(EXIT_REFUSED)
+			})?;
 			let mode = if full {
 				Announce::Full { take, max_line: max_line as usize }
 			} else if json {
@@ -1174,13 +1246,17 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 			} else {
 				Announce::Line
 			};
-			return match wait(&who, conversation, timeout, follow, exclusive, mode, wake_on, since, new_only) {
+			return match wait(&who, &conversations, no_health, timeout, follow, exclusive, mode, wake_on, since, new_only) {
 				c if c == ExitCode::SUCCESS => Ok(()),
 				c => Err(c),
 			};
 		}
-		Cmd::Watch { who, conversation, resume_token, timeout, exclusive } => {
-			return Err(watch(&who, conversation, resume_token, timeout, exclusive));
+		Cmd::Watch { who, conversation, include_health, resume_token, timeout, exclusive } => {
+			let conversations = parse_conversations(&conversation).map_err(|e| {
+				eprintln!("chatctl: {e}");
+				ExitCode::from(EXIT_REFUSED)
+			})?;
+			return Err(watch(&who, &conversations, include_health, resume_token, timeout, exclusive));
 		}
 		Cmd::Supersede { who, id, by, reason } => {
 			let r = call(Request::Supersede { as_: who, id, by, reason })?;
@@ -1206,6 +1282,9 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				if json {
 					print_json(&s);
 					return Ok(());
+				}
+				if let Some(broker) = &s.broker_name {
+					println!("broker: {broker}");
 				}
 				println!("endpoints / threads:");
 				for e in &s.endpoints {
@@ -1270,7 +1349,11 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				print_json(&s);
 				return Ok(());
 			}
-			println!("store {}  head {}", s.store_id, s.head_seq);
+			if let Some(broker) = &s.broker_name {
+				println!("broker {broker}  store {}  head {}", s.store_id, s.head_seq);
+			} else {
+				println!("store {}  head {}", s.store_id, s.head_seq);
+			}
 			println!("unacknowledged ({} shown of {}):", s.unacknowledged.len(), s.unacknowledged_total);
 			for l in &s.unacknowledged {
 				println!(
@@ -1371,6 +1454,9 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 			if json {
 				print_json(&participants);
 				return Ok(());
+			}
+			if let Some(broker) = &s.broker_name {
+				println!("broker: {broker}");
 			}
 			println!(
 				"{:<12} {:<8} {:<10} {:<9} {:<5} {:<9} {:<28} NOTE",
@@ -1586,8 +1672,12 @@ fn bulk_command(selection: BulkSpec, revision: Option<String>, json: bool) -> Re
 
 #[cfg(test)]
 mod tests {
-	use super::{Cli, EXIT_TIMEOUT, announce_before_deadline, check_watchers, cut, fit, skipped_by_floor, wait_seconds};
-	use chatd::proto::{Kind, MessageView};
+	use super::{
+		Cli, EXIT_TIMEOUT, WakeKinds, announce_before_deadline, build_watch_request, check_watchers, cut, fit, is_selected,
+		is_unknown_watch_set, parse_conversations, skipped_by_floor, wait_seconds,
+	};
+	use chatd::proto::{ErrorCode, Kind, MessageView, Request};
+	use chatd::store::{HEALTH_CONVERSATION, SYSTEM_SENDER};
 	use clap::Parser;
 	use std::process::ExitCode;
 
@@ -1703,6 +1793,53 @@ mod tests {
 		);
 		assert_eq!(result, Some(ExitCode::FAILURE));
 		assert_eq!(written.get(), 2, "no later announcement after the context write fails");
+	}
+
+	#[test]
+	fn conversation_parsing_watch_request_selection_and_health_wake_predicate() {
+		assert_eq!(parse_conversations(&[]).unwrap(), Vec::<String>::new());
+		assert_eq!(parse_conversations(&["a".into()]).unwrap(), vec!["a"]);
+		assert_eq!(parse_conversations(&["b,a,b".into(), "c".into()]).unwrap(), vec!["a", "b", "c"]);
+		for bad in ["", "a,", ",a", "a,,b"] {
+			assert!(parse_conversations(&[bad.into()]).is_err(), "must reject {bad:?}");
+		}
+
+		// Watch request selection: wildcard and single --no-health use legacy Watch; multi or include_health use WatchSet.
+		let (req, is_set) = build_watch_request("claude", &[], true, None, false);
+		assert!(!is_set && matches!(req, Request::Watch { conversation: None, .. }));
+		let (req, is_set) = build_watch_request("claude", &["a".into()], false, None, false);
+		assert!(!is_set && matches!(req, Request::Watch { conversation: Some(ref c), .. } if c == "a"));
+		let (req, is_set) = build_watch_request("claude", &["a".into()], true, None, false);
+		assert!(is_set && matches!(req, Request::WatchSet { include_health: true, .. }));
+		let (req, is_set) = build_watch_request("claude", &["a".into(), "b".into()], false, None, false);
+		assert!(is_set && matches!(req, Request::WatchSet { include_health: false, .. }));
+
+		assert!(is_unknown_watch_set(
+			ErrorCode::BadRequest,
+			"unreadable frame: unknown variant `watch_set`, expected one of `send`, `watch`"
+		));
+		assert!(!is_unknown_watch_set(ErrorCode::BadRequest, "conversation \"nilket\" is not allowed"));
+
+		// is_selected: chatd/health bypasses --wake-on unless --no-health is set.
+		let wake_req = WakeKinds(vec![Kind::Request]);
+		let mut health_notice = view("codex STALLED");
+		health_notice.sender = SYSTEM_SENDER.into();
+		health_notice.conversation = HEALTH_CONVERSATION.into();
+		health_notice.kind = Kind::Info;
+		assert!(is_selected(&health_notice, Some(&wake_req), false), "health notice wakes by default");
+		assert!(!is_selected(&health_notice, Some(&wake_req), true), "--no-health disables special health wake bypass");
+		assert!(is_selected(&health_notice, None, true), "unfiltered wake_on still selects health");
+
+		let mut ordinary_info = view("fyi");
+		ordinary_info.kind = Kind::Info;
+		assert!(!is_selected(&ordinary_info, Some(&wake_req), false));
+
+		// CLI requires --conversation with watch --include-health.
+		assert!(Cli::try_parse_from(["chatctl", "watch", "--as", "claude", "--include-health"]).is_err());
+		assert!(Cli::try_parse_from(["chatctl", "watch", "--as", "claude", "--conversation", "a,b", "--include-health"]).is_ok());
+		assert!(
+			Cli::try_parse_from(["chatctl", "wait", "--as", "claude", "--conversation", "a", "--conversation", "b", "--no-health"]).is_ok()
+		);
 	}
 
 	#[test]

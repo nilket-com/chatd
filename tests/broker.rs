@@ -1703,13 +1703,15 @@ fn an_exclusive_watcher_is_refused_while_another_overlaps_and_allowed_after() {
 fn exclusivity_only_counts_overlapping_filters() {
 	let mut e = Env::standard();
 	e.start();
-	let named = e.spawn_wait(&["--conversation", "a"]);
+	// ADR 0019: filtered home waiters include "health" by default, so two different conversations
+	// overlap on "health" unless --no-health is set.
+	let named = e.spawn_wait(&["--conversation", "a", "--no-health"]);
 	e.until_watchers(1);
-	let other = e.spawn_wait(&["--conversation", "b", "--exclusive"]);
+	let other = e.spawn_wait(&["--conversation", "b", "--no-health", "--exclusive"]);
 	e.until_watchers(2);
 	let wildcard = e.spawn_wait(&["--exclusive"]).wait_with_output().unwrap();
 	assert_eq!(code(&wildcard), 7, "a wildcard overlaps the named ones");
-	let same = e.spawn_wait(&["--conversation", "a", "--exclusive"]).wait_with_output().unwrap();
+	let same = e.spawn_wait(&["--conversation", "a", "--no-health", "--exclusive"]).wait_with_output().unwrap();
 	assert_eq!(code(&same), 7);
 	let _ = (finish(named), finish(other));
 }
