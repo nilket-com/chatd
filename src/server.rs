@@ -1,7 +1,7 @@
 //! The daemon: one writer connection behind a mutex, a thread per client connection, server-pushed
 //! watches, and the delivery adapter. External processes never run while the store lock is held.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufReader, BufWriter};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -19,7 +19,7 @@ use crate::proto::{
 	PROTOCOL_VERSION, ParticipantView, PushHold, Request, Response, ServerFrame, WatcherView, read_frame, write_frame,
 };
 use crate::ratelimit::{RateLimitHit, RateLimiter, SendLimits, retry_duration};
-use crate::store::{SYSTEM_SENDER, Store, StoreError, now_ms};
+use crate::store::{AnnotationKind, HEALTH_CONVERSATION, SYSTEM_SENDER, Store, StoreError, now_ms};
 use crate::{adapter, health, hub::Hub, journal, legacy, notify};
 
 pub const MAX_CONNECTIONS: usize = 64;
@@ -70,10 +70,19 @@ pub struct Config {
 	/// How often each inspected participant's session log is checked (`health.rs`); 0 turns the check off.
 	#[serde(default = "default_health_interval_ms")]
 	pub health_interval_ms: u64,
-	/// A participant whose log has not been written for this long while requests addressed to it are
-	/// unanswered is STALLED.
+	/// A participant whose log has not been written for this long while active open requests
+	/// addressed to it have waited at least this long is STALLED.
 	#[serde(default = "default_health_stall_ms")]
 	pub health_stall_ms: u64,
+	/// Lookback window for open requests counted toward STALLED detection (default 24 hours; 0
+	/// disables the upper age bound).
+	#[serde(default = "default_health_stall_window_ms")]
+	pub health_stall_window_ms: u64,
+	/// Optional explicit recipients of daemon health notices (`conversation = "health"`). Absent
+	/// means every participant allowed in `"health"` (all unrestricted home participants plus any
+	/// scoped participant explicitly listing `"health"`), excluding the subject itself.
+	#[serde(default)]
+	pub health_audience: Option<Vec<String>>,
 	/// Where Codex keeps its session logs; default `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
 	#[serde(default)]
 	pub codex_sessions_dir: Option<PathBuf>,
@@ -115,6 +124,9 @@ fn default_health_interval_ms() -> u64 {
 fn default_health_stall_ms() -> u64 {
 	30 * 60_000
 }
+fn default_health_stall_window_ms() -> u64 {
+	24 * 60 * 60_000
+}
 
 impl Default for Config {
 	fn default() -> Self {
@@ -132,6 +144,8 @@ impl Default for Config {
 			push_coalesce: default_push_coalesce(),
 			health_interval_ms: default_health_interval_ms(),
 			health_stall_ms: default_health_stall_ms(),
+			health_stall_window_ms: default_health_stall_window_ms(),
+			health_audience: None,
 			codex_sessions_dir: None,
 		}
 	}
@@ -167,6 +181,9 @@ pub struct ParticipantConf {
 	pub send_rate_per_min: Option<u32>,
 	/// Optional per-participant override for `send_rate_per_hour` (0 disables the hour bucket).
 	pub send_rate_per_hour: Option<u32>,
+	/// Optional conversation allowlist. Absent means unrestricted (home participant); present must
+	/// be non-empty and restricts all operations by/to this participant to the listed conversations.
+	pub allowed_conversations: Option<Vec<String>>,
 }
 
 /// The `wake_kinds` token that stands for every kind.
@@ -229,6 +246,37 @@ impl Config {
 		self.participants.iter().any(|p| p == who) || self.participant.contains_key(who)
 	}
 
+	/// Normalized (sorted, deduplicated) conversation allowlist for `name`, or `None` if unrestricted.
+	pub fn allowed_conversations(&self, name: &str) -> Option<Vec<String>> {
+		let list = self.participant.get(name).and_then(|c| c.allowed_conversations.as_ref())?;
+		let set: BTreeSet<String> = list.iter().cloned().collect();
+		Some(set.into_iter().collect())
+	}
+
+	/// True when `name` is permitted to participate in `conversation`.
+	pub fn allows_conversation(&self, name: &str, conversation: &str) -> bool {
+		match self.participant.get(name).and_then(|c| c.allowed_conversations.as_ref()) {
+			None => true,
+			Some(list) => list.iter().any(|c| c == conversation),
+		}
+	}
+
+	/// Recipients of daemon health notices about `subject` (always excluding `subject`).
+	pub fn health_recipients(&self, subject: &str) -> Vec<String> {
+		let mut out = Vec::new();
+		let candidates: Vec<String> = match &self.health_audience {
+			Some(list) => list.clone(),
+			None => self.participant_names(),
+		};
+		for p in candidates {
+			if p == subject || !self.allows_conversation(&p, HEALTH_CONVERSATION) || out.contains(&p) {
+				continue;
+			}
+			out.push(p);
+		}
+		out
+	}
+
 	fn validate(&self) -> Result<(), String> {
 		for name in self.participant_names() {
 			if !crate::store::valid_name(&name) {
@@ -259,6 +307,45 @@ impl Config {
 						"participant.{name}.wake_kinds: {bad:?} is not a message kind (request, info, progress, final, or all)"
 					));
 				}
+			}
+			if let Some(convs) = &conf.allowed_conversations {
+				if convs.is_empty() {
+					return Err(format!(
+						"participant.{name}.allowed_conversations is empty: omit it for unrestricted access or list at least one conversation"
+					));
+				}
+				if let Some(bad) = convs.iter().find(|c| !crate::store::valid_token(c, crate::proto::MAX_CONVERSATION_LEN)) {
+					return Err(format!(
+						"participant.{name}.allowed_conversations: {bad:?} must be 1-{} of [A-Za-z0-9-_.:]",
+						crate::proto::MAX_CONVERSATION_LEN
+					));
+				}
+			}
+		}
+		if let Some(aud) = &self.health_audience {
+			for p in aud {
+				if p == SYSTEM_SENDER {
+					return Err(format!("health_audience: {SYSTEM_SENDER:?} is reserved and cannot be a recipient"));
+				}
+				if !self.knows(p) {
+					return Err(format!("health_audience: unknown participant {p:?}"));
+				}
+				if !self.allows_conversation(p, HEALTH_CONVERSATION) {
+					return Err(format!("health_audience: participant {p:?} is not allowed in conversation {HEALTH_CONVERSATION:?}"));
+				}
+			}
+		}
+		if self.health_stall_window_ms > 0 {
+			let min_window = if self.health_interval_ms > 0 {
+				self.health_stall_ms.checked_add(self.health_interval_ms)
+			} else {
+				Some(self.health_stall_ms)
+			};
+			if min_window.is_none_or(|min| self.health_stall_window_ms < min) {
+				return Err(format!(
+					"health_stall_window_ms ({}) must be 0 (unbounded) or at least health_stall_ms ({}) + health_interval_ms ({})",
+					self.health_stall_window_ms, self.health_stall_ms, self.health_interval_ms
+				));
 			}
 		}
 		Ok(())
@@ -294,6 +381,7 @@ pub fn directory(
 				health: health.get(&name).cloned(),
 				wake_kinds,
 				queued_for_wake: None,
+				allowed_conversations: config.allowed_conversations(&name),
 				transport: transport.to_string(),
 				expected_transport: expected,
 				product: conf.product,
@@ -304,6 +392,15 @@ pub fn directory(
 		.collect()
 }
 
+/// Live watcher entry tracking both the wire view and the exact effective conversation set
+/// (`None` means all conversations) so overlap, pull-delivery matching, and scoped status
+/// visibility always use real set intersection.
+#[derive(Debug, Clone)]
+pub struct ActiveWatcher {
+	pub view: WatcherView,
+	pub scope: Option<BTreeSet<String>>,
+}
+
 pub struct Shared {
 	pub store: Mutex<Store>,
 	pub db_path: PathBuf,
@@ -312,7 +409,7 @@ pub struct Shared {
 	config_path: PathBuf,
 	pub shutdown: AtomicBool,
 	pub connections: AtomicUsize,
-	pub watchers: Mutex<HashMap<u64, WatcherView>>,
+	pub watchers: Mutex<HashMap<u64, ActiveWatcher>>,
 	pub next_watcher: AtomicU64,
 	/// The last health observation per inspected participant (`health.rs`).
 	pub health: Mutex<BTreeMap<String, HealthView>>,
@@ -543,7 +640,9 @@ fn reserved_name(req: &Request) -> Option<&str> {
 		Request::Receive { as_, .. }
 		| Request::Ack { as_, .. }
 		| Request::Supersede { as_, .. }
-		| Request::ClassifyRehearsal { as_, .. } => vec![as_.as_str()],
+		| Request::ClassifyRehearsal { as_, .. }
+		| Request::Retire { as_, .. }
+		| Request::LogScoped { as_, .. } => vec![as_.as_str()],
 		Request::EndpointRegister { name, .. } | Request::EndpointBind { name, .. } | Request::EndpointUnregister { name } => {
 			vec![name.as_str()]
 		}
@@ -590,8 +689,9 @@ fn receipt_delivery(shared: &Shared, store: &Store, sender: &str, id: &str, dupl
 			}
 		} else {
 			let watchers = shared.watchers.lock().map_err(|_| "watcher registry unavailable".to_string())?;
-			let matching_watcher =
-				watchers.values().any(|w| w.participant == m.recipient && w.conversation.as_ref().is_none_or(|c| *c == m.conversation));
+			let matching_watcher = watchers
+				.values()
+				.any(|w| w.view.participant == m.recipient && w.scope.as_ref().is_none_or(|s| s.contains(&m.conversation)));
 			DeliveryPolicy::Pull { recipient: m.recipient.clone(), matching_watcher }
 		};
 		let mut facts = Vec::new();
@@ -694,6 +794,14 @@ fn endpoint_bound(shared: &Shared, result: &BindResult, wrote: &mut bool) {
 	);
 }
 
+fn check_conversation_scope(config: &Config, who: &str, conversation: &str) -> Result<(), StoreError> {
+	if config.allows_conversation(who, conversation) {
+		Ok(())
+	} else {
+		Err(StoreError::new(ErrorCode::BadRequest, format!("conversation {conversation:?} is not allowed for participant {who:?}")))
+	}
+}
+
 fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 	match &req {
 		Request::ConfigPreview => return refresh_config(shared, None),
@@ -710,16 +818,23 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 		Ok(s) => s,
 		Err(_) => return Response::Error { code: ErrorCode::Storage, message: "store lock poisoned".into() },
 	};
+	let config = shared.config();
 	let mut wrote = false;
 	let resp = match req {
-		Request::BulkPreview { selection } => store.bulk(&selection, None).map(Response::Bulk).unwrap_or_else(err),
-		Request::BulkApply { selection, revision } => match store.bulk(&selection, Some(&revision)) {
-			Ok(result) => {
-				wrote = result.count > 0;
-				Response::Bulk(result)
+		Request::BulkPreview { selection } => {
+			let allowed = config.allowed_conversations(&selection.actor);
+			store.bulk_scoped(&selection, None, allowed.as_deref()).map(Response::Bulk).unwrap_or_else(err)
+		}
+		Request::BulkApply { selection, revision } => {
+			let allowed = config.allowed_conversations(&selection.actor);
+			match store.bulk_scoped(&selection, Some(&revision), allowed.as_deref()) {
+				Ok(result) => {
+					wrote = result.count > 0;
+					Response::Bulk(result)
+				}
+				Err(e) => err(e),
 			}
-			Err(e) => err(e),
-		},
+		}
 		Request::Health => match (store.store_id(), store.head_seq()) {
 			(Ok(id), Ok(head)) => {
 				Response::Health { store_id: id, head_seq: head, schema_version: crate::store::SCHEMA_VERSION, pid: std::process::id() }
@@ -727,23 +842,31 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 			(Err(e), _) | (_, Err(e)) => err(e),
 		},
 		Request::Send(req) => {
-			let limits = shared.config().send_limits(&req.from);
+			let limits = config.send_limits(&req.from);
 			let now = Instant::now();
 			let mut rate_hit: Option<RateLimitHit> = None;
-			match store.send_with_gate(&req, |sender| {
-				let mut rl = shared.rate_limiter.lock().map_err(|_| StoreError::new(ErrorCode::Storage, "rate limiter lock poisoned"))?;
-				if let Err(hit) = rl.check(sender, limits, now) {
-					let msg = format!(
-						"rate limit exceeded for {sender} ({} bucket exhausted; retry in {}; {} ms)",
-						hit.limit,
-						retry_duration(hit.retry_after_ms),
-						hit.retry_after_ms,
-					);
-					rate_hit = Some(hit);
-					return Err(StoreError::new(ErrorCode::RateLimited, msg));
-				}
-				Ok(())
-			}) {
+			match store.send_with_policy(
+				&req,
+				|from, recipient, conversation| {
+					check_conversation_scope(&config, from, conversation)?;
+					check_conversation_scope(&config, recipient, conversation)
+				},
+				|sender| {
+					let mut rl =
+						shared.rate_limiter.lock().map_err(|_| StoreError::new(ErrorCode::Storage, "rate limiter lock poisoned"))?;
+					if let Err(hit) = rl.check(sender, limits, now) {
+						let msg = format!(
+							"rate limit exceeded for {sender} ({} bucket exhausted; retry in {}; {} ms)",
+							hit.limit,
+							retry_duration(hit.retry_after_ms),
+							hit.retry_after_ms,
+						);
+						rate_hit = Some(hit);
+						return Err(StoreError::new(ErrorCode::RateLimited, msg));
+					}
+					Ok(())
+				},
+			) {
 				Ok(mut r) => {
 					wrote = !r.duplicate;
 					if !r.duplicate
@@ -783,59 +906,164 @@ fn dispatch(shared: &Arc<Shared>, req: Request) -> Response {
 				}
 			}
 		}
-		Request::Receive { as_, id } => store.receive(&as_, &id).map(Response::Message).unwrap_or_else(err),
-		Request::Ack { as_, ids } => match store.ack(&as_, &ids) {
-			Ok((acknowledged, already)) => {
-				wrote = !acknowledged.is_empty();
-				for id in &acknowledged {
-					let from = store.receive(&as_, id).map(|m| m.sender).unwrap_or_else(|_| "-".into());
-					journal::log(
-						journal::PRIORITY_INFO,
-						&format!("received {id} by {as_}"),
-						&[("SENDER", &as_), ("FROM", &from), ("RECIPIENT", &as_), ("MESSAGE_ID", id), ("EVENT", "received")],
-					);
-				}
-				Response::Acked { acknowledged, already }
-			}
+		Request::Receive { as_, id } => match store.receive(&as_, &id) {
+			Ok(m) => match check_conversation_scope(&config, &as_, &m.conversation) {
+				Ok(()) => Response::Message(m),
+				Err(e) => err(e),
+			},
 			Err(e) => err(e),
 		},
-		Request::Current { as_, conversation, limit, after, history } => {
-			store.current(as_.as_deref(), conversation.as_deref(), limit, after, history).map(Response::Current).unwrap_or_else(err)
-		}
-		Request::Supersede { as_, id, by, reason } => match store.annotate_work(&as_, &id, Some(&by), &reason) {
-			Ok(()) => {
-				wrote = true;
-				Response::Annotated { id }
-			}
-			Err(e) => err(e),
-		},
-		Request::ClassifyRehearsal { as_, id, reason } => match store.annotate_work(&as_, &id, None, &reason) {
-			Ok(()) => {
-				wrote = true;
-				Response::Annotated { id }
-			}
-			Err(e) => err(e),
-		},
-		Request::Lookup { sender, idempotency_key } => store.lookup(&sender, &idempotency_key).map(Response::Found).unwrap_or_else(err),
-		Request::Status { as_, conversation, limit, unacknowledged_after, unanswered_after } => {
-			match store.status(as_.as_deref(), conversation.as_deref(), limit, unacknowledged_after, unanswered_after) {
-				Ok(mut s) => {
-					s.watchers = shared.watchers.lock().map(|w| w.values().cloned().collect()).unwrap_or_default();
-					let health = shared.health.lock().map(|h| h.clone()).unwrap_or_default();
-					let mut rows = directory(&shared.config(), &s.endpoints, &s.watchers, &health);
-					for row in rows.iter_mut() {
-						if let Some(kinds) = &row.wake_kinds {
-							row.queued_for_wake = store.queued_for_wake(&row.name, kinds, None, 0).ok().map(|(_, total)| total);
-						}
+		Request::Ack { as_, ids } => {
+			let allowed = config.allowed_conversations(&as_);
+			match store.ack_scoped(&as_, &ids, allowed.as_deref()) {
+				Ok((acknowledged, already)) => {
+					wrote = !acknowledged.is_empty();
+					for id in &acknowledged {
+						let from = store.receive(&as_, id).map(|m| m.sender).unwrap_or_else(|_| "-".into());
+						journal::log(
+							journal::PRIORITY_INFO,
+							&format!("received {id} by {as_}"),
+							&[("SENDER", &as_), ("FROM", &from), ("RECIPIENT", &as_), ("MESSAGE_ID", id), ("EVENT", "received")],
+						);
 					}
-					s.participants = Some(rows);
-					Response::Status(s)
+					Response::Acked { acknowledged, already }
 				}
 				Err(e) => err(e),
 			}
 		}
+		Request::Current { as_, conversation, limit, after, history } => {
+			let caller_scope = as_.as_deref().and_then(|w| config.allowed_conversations(w));
+			if let (Some(who), Some(conv)) = (as_.as_deref(), conversation.as_deref())
+				&& let Err(e) = check_conversation_scope(&config, who, conv)
+			{
+				err(e)
+			} else {
+				store
+					.current_scoped(as_.as_deref(), conversation.as_deref(), caller_scope.as_deref(), limit, after, history)
+					.map(|mut v| {
+						if caller_scope.is_some() {
+							v.endpoints.clear();
+						}
+						Response::Current(v)
+					})
+					.unwrap_or_else(err)
+			}
+		}
+		Request::Supersede { as_, id, by, reason } => {
+			let allowed = config.allowed_conversations(&as_);
+			match store.annotate_work_kind(&as_, &id, AnnotationKind::Superseded(&by), &reason, allowed.as_deref()) {
+				Ok(()) => {
+					wrote = true;
+					Response::Annotated { id }
+				}
+				Err(e) => err(e),
+			}
+		}
+		Request::ClassifyRehearsal { as_, id, reason } => {
+			let allowed = config.allowed_conversations(&as_);
+			match store.annotate_work_kind(&as_, &id, AnnotationKind::Rehearsal, &reason, allowed.as_deref()) {
+				Ok(()) => {
+					wrote = true;
+					Response::Annotated { id }
+				}
+				Err(e) => err(e),
+			}
+		}
+		Request::Retire { as_, id, reason } => {
+			let allowed = config.allowed_conversations(&as_);
+			match store.retire_work(&as_, &id, &reason, allowed.as_deref()) {
+				Ok(()) => {
+					wrote = true;
+					Response::Annotated { id }
+				}
+				Err(e) => err(e),
+			}
+		}
+		Request::Lookup { sender, idempotency_key } => match store.lookup(&sender, &idempotency_key) {
+			Ok(r) => {
+				if config.allowed_conversations(&sender).is_some() {
+					match store.receive(&sender, &r.id).and_then(|m| check_conversation_scope(&config, &sender, &m.conversation)) {
+						Ok(()) => Response::Found(r),
+						Err(e) => err(e),
+					}
+				} else {
+					Response::Found(r)
+				}
+			}
+			Err(e) => err(e),
+		},
+		Request::Status { as_, conversation, limit, unacknowledged_after, unanswered_after } => {
+			let caller_scope = as_.as_deref().and_then(|w| config.allowed_conversations(w));
+			if let (Some(who), Some(conv)) = (as_.as_deref(), conversation.as_deref())
+				&& let Err(e) = check_conversation_scope(&config, who, conv)
+			{
+				err(e)
+			} else {
+				match store.status_scoped(
+					as_.as_deref(),
+					conversation.as_deref(),
+					caller_scope.as_deref(),
+					limit,
+					unacknowledged_after,
+					unanswered_after,
+				) {
+					Ok(mut s) => {
+						let active: Vec<ActiveWatcher> = shared.watchers.lock().map(|w| w.values().cloned().collect()).unwrap_or_default();
+						if let Some(allowed) = &caller_scope {
+							let caller = as_.as_deref().unwrap_or("");
+							let allowed_set: BTreeSet<String> = allowed.iter().cloned().collect();
+							let visible_watchers: Vec<WatcherView> = active
+								.into_iter()
+								.filter(|w| w.view.participant == caller || w.scope.as_ref().is_none_or(|ws| !ws.is_disjoint(&allowed_set)))
+								.map(|w| w.view)
+								.collect();
+							let raw_endpoints = std::mem::take(&mut s.endpoints);
+							let mut rows = directory(&config, &raw_endpoints, &visible_watchers, &BTreeMap::new());
+							for row in rows.iter_mut() {
+								row.session = None;
+								row.health = None;
+								row.queued_for_wake = None;
+							}
+							s.watchers = visible_watchers;
+							s.participants = Some(rows);
+						} else {
+							s.watchers = active.into_iter().map(|w| w.view).collect();
+							let health = shared.health.lock().map(|h| h.clone()).unwrap_or_default();
+							let mut rows = directory(&config, &s.endpoints, &s.watchers, &health);
+							for row in rows.iter_mut() {
+								if let Some(kinds) = &row.wake_kinds {
+									let row_scope = config.allowed_conversations(&row.name);
+									row.queued_for_wake = store
+										.queued_for_wake_scoped(&row.name, kinds, None, 0, row_scope.as_deref())
+										.ok()
+										.map(|(_, total)| total);
+								}
+							}
+							s.participants = Some(rows);
+						}
+						Response::Status(s)
+					}
+					Err(e) => err(e),
+				}
+			}
+		}
 		Request::Log { conversation, since_seq, limit } => {
 			store.log(conversation.as_deref(), since_seq, limit).map(|events| Response::Log { events }).unwrap_or_else(err)
+		}
+		Request::LogScoped { as_, conversation, since_seq, limit } => {
+			if !config.knows(&as_) {
+				Response::Error { code: ErrorCode::UnknownParticipant, message: format!("unknown participant {as_:?}") }
+			} else if let Some(conv) = conversation.as_deref()
+				&& let Err(e) = check_conversation_scope(&config, &as_, conv)
+			{
+				err(e)
+			} else {
+				let allowed = config.allowed_conversations(&as_);
+				store
+					.log_scoped(conversation.as_deref(), allowed.as_deref(), since_seq, limit)
+					.map(|events| Response::Log { events })
+					.unwrap_or_else(err)
+			}
 		}
 		Request::EndpointRegister { name, session, exe } => match store.endpoint_bind(&name, &session, &exe, BindMode::Plain) {
 			Ok(result) => {
@@ -910,6 +1138,18 @@ pub fn filter_hash(participant: &str, conversation: Option<&str>) -> String {
 	format!("{h:x}")[..16].to_string()
 }
 
+pub fn filter_hash_scoped(participant: &str, scope: Option<&BTreeSet<String>>) -> String {
+	match scope {
+		None => filter_hash(participant, None),
+		Some(set) if set.len() == 1 => filter_hash(participant, set.iter().next().map(String::as_str)),
+		Some(set) => {
+			let joined = set.iter().cloned().collect::<Vec<_>>().join("\0");
+			let h = Sha256::digest(format!("{participant}\0set:{joined}").as_bytes());
+			format!("{h:x}")[..16].to_string()
+		}
+	}
+}
+
 pub fn resume_token(store_id: &str, generation: i64, filter: &str, seq: i64) -> String {
 	format!("ac1.{store_id}.{generation}.{filter}.{seq}")
 }
@@ -951,14 +1191,32 @@ fn watch<W: io::Write>(
 		Ok(s) => s,
 		Err(e) => return send(w, err(e)),
 	};
-	let known = {
+	let (known, allowed) = {
 		let _store = shared.store.lock().expect("store lock poisoned");
-		shared.config().knows(who)
+		let cfg = shared.config();
+		(cfg.knows(who), cfg.allowed_conversations(who))
 	};
 	if !known {
 		return send(w, Response::Error { code: ErrorCode::UnknownParticipant, message: format!("unknown participant {who:?}") });
 	}
-	let filter = filter_hash(who, conversation);
+	if let (Some(list), Some(conv)) = (&allowed, conversation)
+		&& !list.iter().any(|c| c == conv)
+	{
+		return send(
+			w,
+			Response::Error {
+				code: ErrorCode::BadRequest,
+				message: format!("conversation {conv:?} is not allowed for participant {who:?}"),
+			},
+		);
+	}
+	let effective_scope: Option<BTreeSet<String>> = match (conversation, &allowed) {
+		(Some(c), _) => Some(BTreeSet::from([c.to_owned()])),
+		(None, Some(list)) => Some(list.iter().cloned().collect()),
+		(None, None) => None,
+	};
+	let display_conv: Option<String> = effective_scope.as_ref().map(|s| s.iter().cloned().collect::<Vec<_>>().join(","));
+	let filter = filter_hash_scoped(who, effective_scope.as_ref());
 	// The snapshot is one read transaction, held while its pages are sent: every page is
 	// consistent at `head`, and commits made meanwhile arrive as events after it. Memory stays
 	// bounded: pages are read and sent one at a time.
@@ -967,7 +1225,7 @@ fn watch<W: io::Write>(
 		let store_id = reader.store_id()?;
 		let generation = reader.generation()?;
 		let head = reader.head_seq()?;
-		let total = reader.unacknowledged_count(who, conversation)?;
+		let total = reader.unacknowledged_count_scoped(who, conversation, allowed.as_deref())?;
 		Ok((store_id, generation, head, total))
 	})();
 	let (store_id, generation, head, unacknowledged_total) = match snapshot {
@@ -985,17 +1243,13 @@ fn watch<W: io::Write>(
 		},
 	};
 	let id = shared.next_watcher.fetch_add(1, Ordering::SeqCst);
-	let view = WatcherView {
-		participant: who.to_string(),
-		conversation: conversation.map(str::to_string),
-		connected_at_ms: now_ms(),
-		last_event_seq: last,
-	};
+	let view = WatcherView { participant: who.to_string(), conversation: display_conv, connected_at_ms: now_ms(), last_event_seq: last };
 	// Count, refuse and register under one lock: exclusivity cannot race.
 	let others = {
 		let mut registry = shared.watchers.lock().unwrap();
 		let n =
-			registry.values().filter(|o| o.participant == who && filters_overlap(o.conversation.as_deref(), conversation)).count() as u32;
+			registry.values().filter(|o| o.view.participant == who && filters_overlap(o.scope.as_ref(), effective_scope.as_ref())).count()
+				as u32;
 		if exclusive && n > 0 {
 			drop(registry);
 			let _ = reader.conn().execute_batch("ROLLBACK");
@@ -1012,7 +1266,7 @@ fn watch<W: io::Write>(
 				},
 			);
 		}
-		registry.insert(id, view);
+		registry.insert(id, ActiveWatcher { view, scope: effective_scope });
 		n
 	};
 	journal::log(journal::PRIORITY_INFO, &format!("watch opened by {who}"), &[("SENDER", who), ("EVENT", "watch_open")]);
@@ -1049,7 +1303,7 @@ fn watch<W: io::Write>(
 		)?;
 		let (mut after, mut pages) = (0i64, 0u64);
 		loop {
-			let page = match reader.unacknowledged_page(who, conversation, after, MAX_PAGE) {
+			let page = match reader.unacknowledged_page_scoped(who, conversation, allowed.as_deref(), after, MAX_PAGE) {
 				Ok(p) => p,
 				Err(e) => return send(w, err(e)),
 			};
@@ -1077,7 +1331,7 @@ fn watch<W: io::Write>(
 			}
 			let global = shared.hub.head().max(seen_global);
 			loop {
-				let batch: Vec<EventView> = match reader.events_after(who, conversation, last, WATCH_BATCH) {
+				let batch: Vec<EventView> = match reader.events_after_scoped(who, conversation, allowed.as_deref(), last, WATCH_BATCH) {
 					Ok(b) => b,
 					Err(e) => return send(w, err(e)),
 				};
@@ -1088,7 +1342,7 @@ fn watch<W: io::Write>(
 					send(w, Response::Event { event: ev, resume_token: token })?;
 				}
 				if let Some(v) = shared.watchers.lock().unwrap().get_mut(&id) {
-					v.last_event_seq = last;
+					v.view.last_event_seq = last;
 				}
 				if n < WATCH_BATCH as usize {
 					break;
@@ -1125,10 +1379,10 @@ fn watch<W: io::Write>(
 	Ok(())
 }
 
-/// Two watch filters overlap when either sees every conversation or both name the same one.
-fn filters_overlap(a: Option<&str>, b: Option<&str>) -> bool {
+/// Two watch scopes overlap when either sees every conversation or their conversation sets intersect.
+fn filters_overlap(a: Option<&BTreeSet<String>>, b: Option<&BTreeSet<String>>) -> bool {
 	match (a, b) {
-		(Some(x), Some(y)) => x == y,
+		(Some(x), Some(y)) => !x.is_disjoint(y),
 		_ => true,
 	}
 }
@@ -1136,14 +1390,27 @@ fn filters_overlap(a: Option<&str>, b: Option<&str>) -> bool {
 #[cfg(test)]
 mod overlap_tests {
 	use super::filters_overlap;
+	use std::collections::BTreeSet;
+
+	fn set(items: &[&str]) -> BTreeSet<String> {
+		items.iter().map(|s| (*s).to_owned()).collect()
+	}
 
 	#[test]
 	fn a_wildcard_overlaps_everything_and_named_filters_only_themselves() {
+		let a = set(&["a"]);
+		let b = set(&["b"]);
+		let ab = set(&["a", "b"]);
+		let bc = set(&["b", "c"]);
+		let cd = set(&["c", "d"]);
 		assert!(filters_overlap(None, None));
-		assert!(filters_overlap(None, Some("a")));
-		assert!(filters_overlap(Some("a"), None));
-		assert!(filters_overlap(Some("a"), Some("a")));
-		assert!(!filters_overlap(Some("a"), Some("b")));
+		assert!(filters_overlap(None, Some(&a)));
+		assert!(filters_overlap(Some(&a), None));
+		assert!(filters_overlap(Some(&a), Some(&a)));
+		assert!(!filters_overlap(Some(&a), Some(&b)));
+		assert!(filters_overlap(Some(&ab), Some(&bc)));
+		assert!(filters_overlap(Some(&ab), Some(&b)));
+		assert!(!filters_overlap(Some(&ab), Some(&cd)));
 	}
 }
 
@@ -1333,11 +1600,14 @@ mod receipt_delivery_tests {
 		for (conversation, matching) in [(Some("other"), false), (Some("c"), true), (None, true)] {
 			f.shared.watchers.lock().unwrap().insert(
 				1,
-				WatcherView {
-					participant: "codex".into(),
-					conversation: conversation.map(str::to_owned),
-					connected_at_ms: 0,
-					last_event_seq: 0,
+				ActiveWatcher {
+					view: WatcherView {
+						participant: "codex".into(),
+						conversation: conversation.map(str::to_owned),
+						connected_at_ms: 0,
+						last_event_seq: 0,
+					},
+					scope: conversation.map(|c| BTreeSet::from([c.to_owned()])),
 				},
 			);
 			let d = observation(f.send("pull", Kind::Request, None));
@@ -1666,11 +1936,19 @@ fn normalized(config: &Config) -> serde_json::Value {
 				"wake_kinds": config.wake_kinds(&name),
 				"send_rate_per_min": limits.per_min,
 				"send_rate_per_hour": limits.per_hour,
+				"allowed_conversations": config.allowed_conversations(&name),
 			}),
 		);
 	}
 	value.as_object_mut().unwrap().remove("participants");
 	value["participant"] = participants.into();
+	value["health_audience"] = match &config.health_audience {
+		None => serde_json::Value::Null,
+		Some(list) => {
+			let set: BTreeSet<String> = list.iter().cloned().collect();
+			serde_json::json!(set.into_iter().collect::<Vec<_>>())
+		}
+	};
 	// An explicit default session directory and the resolved default are equivalent.
 	value["codex_sessions_dir"] = serde_json::json!(config.codex_sessions());
 	value
@@ -2075,5 +2353,75 @@ send_rate_per_hour=32
 		let rows = shared.store.lock().unwrap().recent_sender_timestamps(0).unwrap();
 		assert_eq!(rows.len(), 4);
 		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn scope_health_audience_and_stall_window_validation_and_refresh_rules() {
+		// Validation: empty allowed_conversations, bad conversation token, bad health_audience, bad stall window.
+		for (text, needle) in [
+			("[participant.v]\nallowed_conversations = []\n", "allowed_conversations is empty"),
+			("[participant.v]\nallowed_conversations = [\"bad space\"]\n", "allowed_conversations"),
+			("health_audience = [\"nobody\"]\n", "unknown participant"),
+			("health_audience = [\"chatd\"]\n", "reserved"),
+			("health_audience = [\"v\"]\n[participant.v]\nallowed_conversations = [\"strix\"]\n", "not allowed in conversation \"health\""),
+			("health_interval_ms = 5000\nhealth_stall_ms = 30000\nhealth_stall_window_ms = 34999\n", "health_stall_window_ms"),
+			("health_interval_ms = 0\nhealth_stall_ms = 30000\nhealth_stall_window_ms = 29999\n", "health_stall_window_ms"),
+		] {
+			let c: Config = toml::from_str(text).unwrap();
+			let e = c.validate().unwrap_err();
+			assert!(e.contains(needle), "expected {needle:?} in {e:?} for {text:?}");
+		}
+
+		// Valid boundary cases: exact stall + interval, 0 (unbounded), health_audience = [], subject excluded.
+		let exact: Config = toml::from_str("health_interval_ms = 5000\nhealth_stall_ms = 30000\nhealth_stall_window_ms = 35000\n").unwrap();
+		exact.validate().unwrap();
+		let unbounded: Config = toml::from_str("health_stall_window_ms = 0\nhealth_audience = []\n").unwrap();
+		unbounded.validate().unwrap();
+		assert!(unbounded.health_recipients("codex").is_empty());
+
+		let explicit: Config = toml::from_str(
+			"participants = [\"claude\", \"codex\", \"visitor\", \"mon\"]
+health_audience = [\"codex\", \"mon\", \"claude\", \"claude\"]
+[participant.visitor]
+allowed_conversations = [\"strix\"]
+[participant.mon]
+allowed_conversations = [\"strix\", \"health\"]
+",
+		)
+		.unwrap();
+		explicit.validate().unwrap();
+		assert_eq!(explicit.health_recipients("codex"), vec!["mon", "claude"], "subject excluded and deduped");
+
+		let default_aud: Config = toml::from_str(
+			"participants = [\"claude\", \"codex\", \"visitor\", \"mon\"]
+[participant.visitor]
+allowed_conversations = [\"strix\"]
+[participant.mon]
+allowed_conversations = [\"strix\", \"health\"]
+",
+		)
+		.unwrap();
+		default_aud.validate().unwrap();
+		assert_eq!(default_aud.health_recipients("codex"), vec!["claude", "mon"], "visitor without health excluded by default");
+
+		// Normalization: allowed_conversations and health_audience normalize order and duplicates.
+		let a = parse("participants=['a','b']\nhealth_audience=['b','a','a']\n[participant.a]\nallowed_conversations=['s','health','s']");
+		let b = parse("participants=['a','b']\nhealth_audience=['a','b']\n[participant.a]\nallowed_conversations=['health','s']");
+		assert_eq!(config_revision(&a), config_revision(&b));
+
+		// ConfigApply allows hot-adding a new scoped visitor, refuses changing existing scope or top-level settings.
+		let f = Fixture::new();
+		let rev = f.candidate("[participant.visitor]\nproduct='claude'\nallowed_conversations=['strix']\n");
+		let Response::ConfigRefresh { added, applied, .. } = refresh_config(&f.shared, Some(&rev)) else { panic!() };
+		assert!(applied && added == ["visitor"]);
+		assert_eq!(f.shared.config().allowed_conversations("visitor"), Some(vec!["strix".into()]));
+
+		let edit_scope = f.candidate("[participant.visitor]\nproduct='claude'\nallowed_conversations=['strix','other']\n");
+		refused(refresh_config(&f.shared, Some(&edit_scope)), &["changed participant visitor"]);
+		let edit_aud =
+			f.candidate("health_audience=['claude']\n[participant.visitor]\nproduct='claude'\nallowed_conversations=['strix']\n");
+		refused(refresh_config(&f.shared, Some(&edit_aud)), &["health_audience"]);
+		let edit_win = f.candidate("health_stall_window_ms=0\n[participant.visitor]\nproduct='claude'\nallowed_conversations=['strix']\n");
+		refused(refresh_config(&f.shared, Some(&edit_win)), &["health_stall_window_ms"]);
 	}
 }

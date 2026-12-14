@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value};
 use serde_json::json;
 
 use crate::proto::{
@@ -157,6 +157,42 @@ pub struct Delivery {
 	pub endpoint: EndpointView,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StallOpen {
+	pub count: i64,
+	pub oldest_created_at_ms: Option<i64>,
+	pub oldest_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationKind<'a> {
+	Superseded(&'a str),
+	Rehearsal,
+	Retired,
+}
+
+/// Builds an optional SQL `AND <col> IS NOT NULL AND <col> IN (?k, ...)` clause together with
+/// bound text parameters. `None` imposes no restriction; `Some(&[])` matches nothing.
+pub(crate) fn conv_in_sql(col: &str, allowed: Option<&[String]>, first_idx: usize) -> (String, Vec<Value>) {
+	let Some(list) = allowed else {
+		return (String::new(), Vec::new());
+	};
+	if list.is_empty() {
+		return (" AND 1=0".into(), Vec::new());
+	}
+	let placeholders: Vec<String> = (0..list.len()).map(|i| format!("?{}", first_idx + i)).collect();
+	let sql = format!(" AND {col} IS NOT NULL AND {col} IN ({})", placeholders.join(", "));
+	let vals = list.iter().cloned().map(Value::Text).collect();
+	(sql, vals)
+}
+
+fn opt_text(s: Option<&str>) -> Value {
+	match s {
+		Some(v) => Value::Text(v.to_owned()),
+		None => Value::Null,
+	}
+}
+
 fn kind_of(s: &str) -> Result<Kind> {
 	Kind::parse(s).ok_or_else(|| StoreError::new(ErrorCode::Storage, format!("stored kind {s:?} is not valid")))
 }
@@ -167,7 +203,7 @@ pub(crate) fn valid_name(s: &str) -> bool {
 		&& s.bytes().enumerate().all(|(i, b)| b.is_ascii_lowercase() || (i > 0 && (b.is_ascii_digit() || b == b'-')))
 }
 
-fn valid_token(s: &str, max: usize) -> bool {
+pub(crate) fn valid_token(s: &str, max: usize) -> bool {
 	!s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
 }
 
@@ -362,6 +398,16 @@ impl Store {
 	where
 		F: FnOnce(&str) -> Result<()>,
 	{
+		self.send_with_policy(req, |_, _, _| Ok(()), gate)
+	}
+
+	/// Like `send_with_gate`, additionally running `check_scope(from, recipient, conversation)` right
+	/// after resolving `(recipient, conversation)` and before idempotency lookup, `gate`, or write.
+	pub fn send_with_policy<S, G>(&mut self, req: &SendReq, check_scope: S, gate: G) -> Result<Receipt>
+	where
+		S: FnOnce(&str, &str, &str) -> Result<()>,
+		G: FnOnce(&str) -> Result<()>,
+	{
 		self.require_participant(&req.from)?;
 		if !valid_token(&req.idempotency_key, MAX_KEY_LEN) {
 			return Err(StoreError::new(ErrorCode::BadRequest, "idempotency key must be 1-128 of [A-Za-z0-9-_.:]"));
@@ -424,6 +470,8 @@ impl Store {
 		if !valid_token(&conversation, MAX_CONVERSATION_LEN) {
 			return Err(StoreError::new(ErrorCode::BadRequest, "conversation must be 1-64 of [A-Za-z0-9-_.:]"));
 		}
+
+		check_scope(&req.from, &recipient, &conversation)?;
 
 		if let Some((receipt, m)) = self.receipt_for(&req.from, &req.idempotency_key)? {
 			let same = m.recipient == recipient
@@ -515,6 +563,11 @@ impl Store {
 
 	/// Acknowledges receipt by the recipient. Idempotent; never marks a request answered.
 	pub fn ack(&mut self, reader: &str, ids: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+		self.ack_scoped(reader, ids, None)
+	}
+
+	/// Like `ack`, additionally verifying every message's conversation is in `allowed` before commit.
+	pub fn ack_scoped(&mut self, reader: &str, ids: &[String], allowed: Option<&[String]>) -> Result<(Vec<String>, Vec<String>)> {
 		self.require_participant(reader)?;
 		let now = now_ms();
 		let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -530,6 +583,14 @@ impl Store {
 			};
 			if recipient != reader {
 				return Err(StoreError::new(ErrorCode::BadRequest, format!("message {id} is addressed to {recipient}, not {reader}")));
+			}
+			if let Some(list) = allowed
+				&& !list.iter().any(|c| c == &conversation)
+			{
+				return Err(StoreError::new(
+					ErrorCode::BadRequest,
+					format!("conversation {conversation:?} is not allowed for participant {reader:?}"),
+				));
 			}
 			let fresh =
 				tx.execute("INSERT OR IGNORE INTO acks (reader, message_id, at_ms) VALUES (?1, ?2, ?3)", params![reader, id, now])?;
@@ -547,54 +608,106 @@ impl Store {
 		Ok((acked, already))
 	}
 
-	/// Messages addressed to `reader` without an acknowledgement, oldest first. Holes are kept:
-	/// an acknowledged later message never hides an unacknowledged earlier one.
 	/// One page of the messages addressed to `reader` without an acknowledgement, oldest first,
 	/// after `after_seq`. Holes are kept: an acknowledged later message never hides an
 	/// unacknowledged earlier one. Callers page with the last returned `seq`.
 	pub fn unacknowledged_page(&self, reader: &str, conversation: Option<&str>, after_seq: i64, limit: u32) -> Result<Vec<MessageView>> {
-		let mut stmt = self.conn.prepare(
+		self.unacknowledged_page_scoped(reader, conversation, None, after_seq, limit)
+	}
+
+	pub fn unacknowledged_page_scoped(
+		&self,
+		reader: &str,
+		conversation: Option<&str>,
+		allowed: Option<&[String]>,
+		after_seq: i64,
+		limit: u32,
+	) -> Result<Vec<MessageView>> {
+		let (scope_sql, mut scope_vals) = conv_in_sql("m.conversation", allowed, 5);
+		let mut vals = vec![
+			Value::Text(reader.to_owned()),
+			opt_text(conversation),
+			Value::Integer(after_seq),
+			Value::Integer(limit.min(MAX_PAGE) as i64),
+		];
+		vals.append(&mut scope_vals);
+		let mut stmt = self.conn.prepare(&format!(
 			"SELECT m.id FROM messages m
-             WHERE m.recipient = ?1 AND (?2 IS NULL OR m.conversation = ?2) AND m.seq > ?3
+             WHERE m.recipient = ?1 AND (?2 IS NULL OR m.conversation = ?2) AND m.seq > ?3{scope_sql}
                AND NOT EXISTS (SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)
                AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.reader = m.recipient AND a.message_id = m.id)
-             ORDER BY m.seq LIMIT ?4",
-		)?;
-		let ids: Vec<String> = stmt
-			.query_map(params![reader, conversation, after_seq, limit.min(MAX_PAGE)], |r| r.get(0))?
-			.collect::<std::result::Result<_, _>>()?;
+             ORDER BY m.seq LIMIT ?4"
+		))?;
+		let ids: Vec<String> = stmt.query_map(params_from_iter(vals), |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
 		ids.iter().map(|id| self.view_without_body(id)).collect()
 	}
 
 	pub fn unacknowledged_count(&self, reader: &str, conversation: Option<&str>) -> Result<i64> {
+		self.unacknowledged_count_scoped(reader, conversation, None)
+	}
+
+	pub fn unacknowledged_count_scoped(&self, reader: &str, conversation: Option<&str>, allowed: Option<&[String]>) -> Result<i64> {
+		let (scope_sql, mut scope_vals) = conv_in_sql("m.conversation", allowed, 3);
+		let mut vals = vec![Value::Text(reader.to_owned()), opt_text(conversation)];
+		vals.append(&mut scope_vals);
 		Ok(self.conn.query_row(
-			"SELECT count(*) FROM messages m
-             WHERE m.recipient = ?1 AND (?2 IS NULL OR m.conversation = ?2)
-               AND NOT EXISTS (SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)
-               AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.reader = m.recipient AND a.message_id = m.id)",
-			params![reader, conversation],
+			&format!(
+				"SELECT count(*) FROM messages m
+                 WHERE m.recipient = ?1 AND (?2 IS NULL OR m.conversation = ?2){scope_sql}
+                   AND NOT EXISTS (SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)
+                   AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.reader = m.recipient AND a.message_id = m.id)"
+			),
+			params_from_iter(vals),
 			|r| r.get(0),
 		)?)
 	}
 
 	/// Events for `audience` after `after_seq` (optionally one conversation), ascending, bounded.
 	pub fn events_after(&self, audience: &str, conversation: Option<&str>, after_seq: i64, limit: u32) -> Result<Vec<EventView>> {
-		let mut stmt = self.conn.prepare(
+		self.events_after_scoped(audience, conversation, None, after_seq, limit)
+	}
+
+	pub fn events_after_scoped(
+		&self,
+		audience: &str,
+		conversation: Option<&str>,
+		allowed: Option<&[String]>,
+		after_seq: i64,
+		limit: u32,
+	) -> Result<Vec<EventView>> {
+		let (scope_sql, mut scope_vals) = conv_in_sql("conversation", allowed, 5);
+		let mut vals =
+			vec![Value::Text(audience.to_owned()), Value::Integer(after_seq), opt_text(conversation), Value::Integer(limit as i64)];
+		vals.append(&mut scope_vals);
+		let mut stmt = self.conn.prepare(&format!(
 			"SELECT seq, at_ms, kind, audience, message_id, conversation, detail FROM events
-             WHERE audience = ?1 AND seq > ?2 AND (?3 IS NULL OR conversation IS NULL OR conversation = ?3)
+             WHERE audience = ?1 AND seq > ?2 AND (?3 IS NULL OR conversation IS NULL OR conversation = ?3){scope_sql}
                AND (kind <> 'message_stored' OR NOT EXISTS (SELECT 1 FROM work_annotations w WHERE w.message_id=events.message_id))
-             ORDER BY seq LIMIT ?4",
-		)?;
-		let rows = stmt.query_map(params![audience, after_seq, conversation, limit], event_row)?;
+             ORDER BY seq LIMIT ?4"
+		))?;
+		let rows = stmt.query_map(params_from_iter(vals), event_row)?;
 		Ok(rows.collect::<std::result::Result<_, _>>()?)
 	}
 
 	pub fn log(&self, conversation: Option<&str>, since_seq: Option<i64>, limit: u32) -> Result<Vec<EventView>> {
-		let mut stmt = self.conn.prepare(
+		self.log_scoped(conversation, None, since_seq, limit)
+	}
+
+	pub fn log_scoped(
+		&self,
+		conversation: Option<&str>,
+		allowed: Option<&[String]>,
+		since_seq: Option<i64>,
+		limit: u32,
+	) -> Result<Vec<EventView>> {
+		let (scope_sql, mut scope_vals) = conv_in_sql("conversation", allowed, 4);
+		let mut vals = vec![Value::Integer(since_seq.unwrap_or(0)), opt_text(conversation), Value::Integer(limit.min(MAX_LOG_PAGE) as i64)];
+		vals.append(&mut scope_vals);
+		let mut stmt = self.conn.prepare(&format!(
 			"SELECT seq, at_ms, kind, audience, message_id, conversation, detail FROM events
-             WHERE seq > ?1 AND (?2 IS NULL OR conversation = ?2) ORDER BY seq LIMIT ?3",
-		)?;
-		let rows = stmt.query_map(params![since_seq.unwrap_or(0), conversation, limit.min(MAX_LOG_PAGE)], event_row)?;
+             WHERE seq > ?1 AND (?2 IS NULL OR conversation = ?2){scope_sql} ORDER BY seq LIMIT ?3"
+		))?;
+		let rows = stmt.query_map(params_from_iter(vals), event_row)?;
 		Ok(rows.collect::<std::result::Result<_, _>>()?)
 	}
 
@@ -631,11 +744,25 @@ impl Store {
 		unacknowledged_after: Option<i64>,
 		unanswered_after: Option<i64>,
 	) -> Result<StatusView> {
+		self.status_scoped(who, conversation, None, limit, unacknowledged_after, unanswered_after)
+	}
+
+	pub fn status_scoped(
+		&self,
+		who: Option<&str>,
+		conversation: Option<&str>,
+		allowed: Option<&[String]>,
+		limit: u32,
+		unacknowledged_after: Option<i64>,
+		unanswered_after: Option<i64>,
+	) -> Result<StatusView> {
 		if let Some(w) = who {
 			self.require_participant(w)?;
 		}
 		let limit = limit.clamp(1, MAX_PAGE) as i64;
 		let now = now_ms();
+		let (scope_count_sql, scope_count_vals) = conv_in_sql("m.conversation", allowed, 3);
+		let (scope_page_sql, scope_page_vals) = conv_in_sql("m.conversation", allowed, 5);
 		const UNACK: &str = "FROM messages m
              WHERE (?1 IS NULL OR m.recipient = ?1) AND (?2 IS NULL OR m.conversation = ?2)
                AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.reader = m.recipient AND a.message_id = m.id)";
@@ -643,11 +770,16 @@ impl Store {
              WHERE m.kind = 'request' AND (?1 IS NULL OR m.sender = ?1 OR m.recipient = ?1) AND (?2 IS NULL OR m.conversation = ?2)
                AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.kind = 'final')";
 		let page = |filter: &str, after: Option<i64>| -> Result<(Vec<StatusLine>, i64, Option<i64>)> {
-			let total: i64 = self.conn.query_row(&format!("SELECT count(*) {filter}"), params![who, conversation], |r| r.get(0))?;
-			let mut stmt = self.conn.prepare(&format!("SELECT m.id, m.seq {filter} AND m.seq > ?3 ORDER BY m.seq LIMIT ?4"))?;
-			let rows: Vec<(String, i64)> = stmt
-				.query_map(params![who, conversation, after.unwrap_or(0), limit + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
-				.collect::<std::result::Result<_, _>>()?;
+			let mut cvals = vec![opt_text(who), opt_text(conversation)];
+			cvals.extend(scope_count_vals.iter().cloned());
+			let total: i64 =
+				self.conn.query_row(&format!("SELECT count(*) {filter}{scope_count_sql}"), params_from_iter(cvals), |r| r.get(0))?;
+			let mut pvals = vec![opt_text(who), opt_text(conversation), Value::Integer(after.unwrap_or(0)), Value::Integer(limit + 1)];
+			pvals.extend(scope_page_vals.iter().cloned());
+			let mut stmt =
+				self.conn.prepare(&format!("SELECT m.id, m.seq {filter}{scope_page_sql} AND m.seq > ?3 ORDER BY m.seq LIMIT ?4"))?;
+			let rows: Vec<(String, i64)> =
+				stmt.query_map(params_from_iter(pvals), |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
 			let more = rows.len() as i64 > limit;
 			let mut lines = Vec::new();
 			let mut last = None;
@@ -663,16 +795,24 @@ impl Store {
              WHERE a.id = (SELECT max(id) FROM attempts b WHERE b.message_id = a.message_id)
                AND a.state IN ('failed', 'uncertain', 'started')
                AND (?1 IS NULL OR m.sender = ?1 OR m.recipient = ?1) AND (?2 IS NULL OR m.conversation = ?2)";
-		let all_candidates: i64 = self.conn.query_row(&format!("SELECT count(*) {ATTEMPTS}"), params![who, conversation], |r| r.get(0))?;
+		let mut avals = vec![opt_text(who), opt_text(conversation)];
+		avals.extend(scope_count_vals.iter().cloned());
+		let all_candidates: i64 =
+			self.conn.query_row(&format!("SELECT count(*) {ATTEMPTS}{scope_count_sql}"), params_from_iter(avals.clone()), |r| r.get(0))?;
 		let actionable = format!(
-			"{ATTEMPTS} AND NOT EXISTS(SELECT 1 FROM acks k WHERE k.message_id=m.id AND k.reader=m.recipient) AND NOT EXISTS(SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)"
+			"{ATTEMPTS}{scope_count_sql} AND NOT EXISTS(SELECT 1 FROM acks k WHERE k.message_id=m.id AND k.reader=m.recipient) AND NOT EXISTS(SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)"
 		);
-		let attempts_total: i64 =
-			self.conn.query_row(&format!("SELECT count(*) {actionable}"), params![who, conversation], |r| r.get(0))?;
+		let attempts_total: i64 = self.conn.query_row(&format!("SELECT count(*) {actionable}"), params_from_iter(avals), |r| r.get(0))?;
+		let (scope_att_sql, scope_att_vals) = conv_in_sql("m.conversation", allowed, 4);
+		let actionable_page = format!(
+			"{ATTEMPTS}{scope_att_sql} AND NOT EXISTS(SELECT 1 FROM acks k WHERE k.message_id=m.id AND k.reader=m.recipient) AND NOT EXISTS(SELECT 1 FROM work_annotations w WHERE w.message_id=m.id)"
+		);
+		let mut apvals = vec![opt_text(who), opt_text(conversation), Value::Integer(limit)];
+		apvals.extend(scope_att_vals);
 		let mut stmt = self.conn.prepare(&format!(
-            "SELECT a.id, a.message_id, a.endpoint, a.generation, a.state, a.started_at_ms, a.finished_at_ms, a.exit_code, a.error {actionable} ORDER BY a.id LIMIT ?3"
-        ))?;
-		let attempts = stmt.query_map(params![who, conversation, limit], attempt_row)?.collect::<std::result::Result<_, _>>()?;
+			"SELECT a.id, a.message_id, a.endpoint, a.generation, a.state, a.started_at_ms, a.finished_at_ms, a.exit_code, a.error {actionable_page} ORDER BY a.id LIMIT ?3"
+		))?;
+		let attempts = stmt.query_map(params_from_iter(apvals), attempt_row)?.collect::<std::result::Result<_, _>>()?;
 		Ok(StatusView {
 			participants: None,
 			store_id: self.store_id()?,
@@ -693,6 +833,26 @@ impl Store {
 
 	/// Explicit annotations never acknowledge messages or synthesize replies.
 	pub fn annotate_work(&mut self, actor: &str, id: &str, by: Option<&str>, reason: &str) -> Result<()> {
+		let kind = match by {
+			Some(b) => AnnotationKind::Superseded(b),
+			None => AnnotationKind::Rehearsal,
+		};
+		self.annotate_work_kind(actor, id, kind, reason, None)
+	}
+
+	/// Single-request explicit retirement (reuses Schema 3 `work_annotations.retired`).
+	pub fn retire_work(&mut self, actor: &str, id: &str, reason: &str, allowed: Option<&[String]>) -> Result<()> {
+		self.annotate_work_kind(actor, id, AnnotationKind::Retired, reason, allowed)
+	}
+
+	pub fn annotate_work_kind(
+		&mut self,
+		actor: &str,
+		id: &str,
+		kind: AnnotationKind<'_>,
+		reason: &str,
+		allowed: Option<&[String]>,
+	) -> Result<()> {
 		self.require_participant(actor)?;
 		if reason.trim().is_empty() || reason.len() > 1024 {
 			return Err(StoreError::new(ErrorCode::BadRequest, "reason must contain 1-1024 bytes"));
@@ -701,6 +861,18 @@ impl Store {
 		if old.sender != actor || old.kind != Kind::Request {
 			return Err(StoreError::new(ErrorCode::BadRequest, "only the request sender may annotate it"));
 		}
+		if let Some(list) = allowed
+			&& !list.iter().any(|c| c == &old.conversation)
+		{
+			return Err(StoreError::new(
+				ErrorCode::BadRequest,
+				format!("conversation {:?} is not allowed for participant {actor:?}", old.conversation),
+			));
+		}
+		let by = match kind {
+			AnnotationKind::Superseded(b) => Some(b),
+			AnnotationKind::Rehearsal | AnnotationKind::Retired => None,
+		};
 		if let Some(by) = by {
 			let new = self.view_without_body(by)?;
 			if new.kind != Kind::Request
@@ -715,35 +887,46 @@ impl Store {
 				));
 			}
 		}
+		let want_rehearsal = matches!(kind, AnnotationKind::Rehearsal);
+		let want_retired = matches!(kind, AnnotationKind::Retired);
 		let now = now_ms();
 		let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		// One immutable annotation; conflicting rewrites are refused rather than silently changing history.
-		let previous: Option<(Option<String>, String, String, bool)> = tx
-			.query_row("SELECT by_request,actor,reason,retired FROM work_annotations WHERE message_id=?1", [id], |r| {
-				Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+		let previous: Option<(Option<String>, bool, String, String, bool)> = tx
+			.query_row("SELECT by_request,rehearsal,actor,reason,retired FROM work_annotations WHERE message_id=?1", [id], |r| {
+				Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 			})
 			.optional()?;
 		if let Some(previous) = previous {
-			if previous == (by.map(str::to_owned), actor.to_owned(), reason.to_owned(), false) {
+			if previous == (by.map(str::to_owned), want_rehearsal, actor.to_owned(), reason.to_owned(), want_retired) {
 				return Ok(());
 			}
 			return Err(StoreError::new(ErrorCode::Conflict, "request already has a different annotation"));
 		}
+		if want_retired {
+			let has_final: bool =
+				tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE reply_to=?1 AND kind='final')", [id], |r| r.get(0))?;
+			if has_final {
+				return Err(StoreError::new(ErrorCode::Conflict, "request already has a final reply"));
+			}
+		}
 		tx.execute(
-			"INSERT INTO work_annotations (message_id,by_request,rehearsal,actor,reason,at_ms) VALUES (?1,?2,?3,?4,?5,?6)",
-			params![id, by, i64::from(by.is_none()), actor, reason, now],
+			"INSERT INTO work_annotations (message_id,by_request,rehearsal,actor,reason,at_ms,retired) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+			params![id, by, i64::from(want_rehearsal), actor, reason, now, i64::from(want_retired)],
 		)?;
+		let event_kind = match kind {
+			AnnotationKind::Superseded(_) => "superseded",
+			AnnotationKind::Rehearsal => "rehearsal",
+			AnnotationKind::Retired => "retired",
+		};
+		let detail = match kind {
+			AnnotationKind::Retired => json!({"actor":actor,"reason":reason}).to_string(),
+			AnnotationKind::Superseded(_) | AnnotationKind::Rehearsal => json!({"by":by,"actor":actor,"reason":reason}).to_string(),
+		};
 		for audience in BTreeSet::from([old.sender.as_str(), old.recipient.as_str()]) {
 			tx.execute(
 				"INSERT INTO events (at_ms,kind,audience,message_id,conversation,detail) VALUES (?1,?2,?3,?4,?5,?6)",
-				params![
-					now,
-					if by.is_some() { "superseded" } else { "rehearsal" },
-					audience,
-					id,
-					old.conversation,
-					json!({"by":by,"actor":actor,"reason":reason}).to_string()
-				],
+				params![now, event_kind, audience, id, old.conversation, detail],
 			)?;
 		}
 		tx.commit()?;
@@ -754,6 +937,18 @@ impl Store {
 		&self,
 		who: Option<&str>,
 		conversation: Option<&str>,
+		limit: u32,
+		after: Option<String>,
+		history: bool,
+	) -> Result<CurrentView> {
+		self.current_scoped(who, conversation, None, limit, after, history)
+	}
+
+	pub fn current_scoped(
+		&self,
+		who: Option<&str>,
+		conversation: Option<&str>,
+		allowed: Option<&[String]>,
 		limit: u32,
 		after: Option<String>,
 		history: bool,
@@ -773,19 +968,33 @@ impl Store {
 				}
 			}
 		};
-		let filter = "FROM messages m LEFT JOIN work_annotations w ON w.message_id=m.id
+		let (scope_count_sql, scope_count_vals) = conv_in_sql("m.conversation", allowed, 5);
+		let filter_base = "FROM messages m LEFT JOIN work_annotations w ON w.message_id=m.id
             WHERE m.kind='request' AND m.seq <= ?4 AND (?1 IS NULL OR m.sender=?1 OR m.recipient=?1)
             AND (?2 IS NULL OR m.conversation=?2)
             AND (?3 OR (w.message_id IS NULL AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.reply_to=m.id AND r.kind='final')))";
+		let mut cvals = vec![opt_text(who), opt_text(conversation), Value::Integer(i64::from(history)), Value::Integer(snapshot)];
+		cvals.extend(scope_count_vals);
 		let total =
-			self.conn.query_row(&format!("SELECT count(*) {filter}"), params![who, conversation, history, snapshot], |r| r.get(0))?;
+			self.conn.query_row(&format!("SELECT count(*) {filter_base}{scope_count_sql}"), params_from_iter(cvals), |r| r.get(0))?;
 		let limit = limit.clamp(1, MAX_PAGE) as usize;
+		let (scope_page_sql, scope_page_vals) = conv_in_sql("m.conversation", allowed, 7);
+		let mut pvals = vec![
+			opt_text(who),
+			opt_text(conversation),
+			Value::Integer(i64::from(history)),
+			Value::Integer(snapshot),
+			Value::Integer(before),
+			Value::Integer(limit as i64 + 1),
+		];
+		pvals.extend(scope_page_vals);
 		let mut stmt = self.conn.prepare(&format!(
-            "SELECT * FROM (SELECT m.id,m.seq,w.by_request,w.reason,w.rehearsal,
+			"SELECT * FROM (SELECT m.id,m.seq,w.by_request,w.reason,w.rehearsal,
              max(m.seq,coalesce((SELECT max(p.seq) FROM messages p WHERE p.reply_to=m.id AND p.kind='progress' AND p.seq<=?4),m.seq)) AS activity_seq, w.retired
-             {filter}) WHERE activity_seq < ?5 ORDER BY activity_seq DESC LIMIT ?6"))?;
+             {filter_base}{scope_page_sql}) WHERE activity_seq < ?5 ORDER BY activity_seq DESC LIMIT ?6"
+		))?;
 		let records = stmt
-			.query_map(params![who, conversation, history, snapshot, before, limit as i64 + 1], |r| {
+			.query_map(params_from_iter(pvals), |r| {
 				Ok((
 					r.get::<_, String>(0)?,
 					r.get::<_, i64>(1)?,
@@ -1004,17 +1213,31 @@ impl Store {
 	///   backoff elapsed. A submitted, started or uncertain latest attempt, or a failure under an
 	///   older generation, is never retried automatically.
 	pub fn due_deliveries(&self, now: i64, waking: &dyn Fn(&str) -> Vec<Kind>) -> Result<Vec<Delivery>> {
+		self.due_deliveries_scoped(now, waking, &|_| None)
+	}
+
+	pub fn due_deliveries_scoped(
+		&self,
+		now: i64,
+		waking: &dyn Fn(&str) -> Vec<Kind>,
+		allowed: &dyn Fn(&str) -> Option<Vec<String>>,
+	) -> Result<Vec<Delivery>> {
 		let mut out = Vec::new();
 		for ep in self.endpoints()? {
 			let kinds = waking(&ep.name);
-			let mut stmt = self.conn.prepare(
+			let scope = allowed(&ep.name);
+			let (scope_sql, mut scope_vals) = conv_in_sql("m.conversation", scope.as_deref(), 2);
+			let mut vals = vec![Value::Text(ep.name.clone())];
+			vals.append(&mut scope_vals);
+			let mut stmt = self.conn.prepare(&format!(
 				"SELECT m.id, m.kind, EXISTS (SELECT 1 FROM redeliveries r WHERE r.message_id = m.id) FROM messages m
-                 WHERE m.recipient = ?1
+                 WHERE m.recipient = ?1{scope_sql}
                    AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.reader = m.recipient AND a.message_id = m.id)
-                 ORDER BY m.seq",
-			)?;
-			let rows: Vec<(String, String, bool)> =
-				stmt.query_map([&ep.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
+                 ORDER BY m.seq"
+			))?;
+			let rows: Vec<(String, String, bool)> = stmt
+				.query_map(params_from_iter(vals), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+				.collect::<std::result::Result<_, _>>()?;
 			for (id, kind, redelivered) in rows {
 				if !redelivered && !kinds.contains(&kind_of(&kind)?) {
 					continue;
@@ -1146,6 +1369,15 @@ impl Store {
 	/// endpoint was rebound (generation, session or executable changed) since `due_deliveries`,
 	/// nothing is recorded and `None` is returned.
 	pub fn begin_attempt(&mut self, d: &Delivery) -> Result<Option<i64>> {
+		self.begin_attempt_scoped(d, None)
+	}
+
+	pub fn begin_attempt_scoped(&mut self, d: &Delivery, allowed: Option<&[String]>) -> Result<Option<i64>> {
+		if let Some(list) = allowed
+			&& !list.iter().any(|c| c == &d.message.conversation)
+		{
+			return Ok(None);
+		}
 		let now = now_ms();
 		let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 		let current: Option<EndpointView> = tx
@@ -1188,6 +1420,17 @@ impl Store {
 	/// (no digest row, and no attempt of their own other than failed ones), except `exclude`: oldest
 	/// first, at most `limit` (<= MAX_PAGE), with the total.
 	pub fn queued_for_wake(&self, recipient: &str, waking: &[Kind], exclude: Option<&str>, limit: u32) -> Result<(Vec<MessageView>, i64)> {
+		self.queued_for_wake_scoped(recipient, waking, exclude, limit, None)
+	}
+
+	pub fn queued_for_wake_scoped(
+		&self,
+		recipient: &str,
+		waking: &[Kind],
+		exclude: Option<&str>,
+		limit: u32,
+		allowed: Option<&[String]>,
+	) -> Result<(Vec<MessageView>, i64)> {
 		const QUEUED: &str = "FROM messages m
              WHERE m.recipient = ?1 AND (?2 IS NULL OR m.id <> ?2)
                AND ((m.kind = 'request' AND ?3) OR (m.kind = 'info' AND ?4) OR (m.kind = 'progress' AND ?5) OR (m.kind = 'final' AND ?6))
@@ -1197,12 +1440,31 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM attempts t WHERE t.message_id = m.id AND t.state <> 'failed')";
 		let queued = |k: Kind| !waking.contains(&k);
 		let (q, i, p, f) = (queued(Kind::Request), queued(Kind::Info), queued(Kind::Progress), queued(Kind::Final));
+		let (scope_count_sql, scope_count_vals) = conv_in_sql("m.conversation", allowed, 7);
+		let mut cvals = vec![
+			Value::Text(recipient.to_owned()),
+			opt_text(exclude),
+			Value::Integer(i64::from(q)),
+			Value::Integer(i64::from(i)),
+			Value::Integer(i64::from(p)),
+			Value::Integer(i64::from(f)),
+		];
+		cvals.extend(scope_count_vals);
 		let total: i64 =
-			self.conn.query_row(&format!("SELECT count(*) {QUEUED}"), params![recipient, exclude, q, i, p, f], |r| r.get(0))?;
-		let mut stmt = self.conn.prepare(&format!("SELECT m.id {QUEUED} ORDER BY m.seq LIMIT ?7"))?;
-		let ids: Vec<String> = stmt
-			.query_map(params![recipient, exclude, q, i, p, f, limit.min(MAX_PAGE)], |r| r.get(0))?
-			.collect::<std::result::Result<_, _>>()?;
+			self.conn.query_row(&format!("SELECT count(*) {QUEUED}{scope_count_sql}"), params_from_iter(cvals), |r| r.get(0))?;
+		let (scope_page_sql, scope_page_vals) = conv_in_sql("m.conversation", allowed, 8);
+		let mut pvals = vec![
+			Value::Text(recipient.to_owned()),
+			opt_text(exclude),
+			Value::Integer(i64::from(q)),
+			Value::Integer(i64::from(i)),
+			Value::Integer(i64::from(p)),
+			Value::Integer(i64::from(f)),
+			Value::Integer(limit.min(MAX_PAGE) as i64),
+		];
+		pvals.extend(scope_page_vals);
+		let mut stmt = self.conn.prepare(&format!("SELECT m.id {QUEUED}{scope_page_sql} ORDER BY m.seq LIMIT ?7"))?;
+		let ids: Vec<String> = stmt.query_map(params_from_iter(pvals), |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
 		let items = ids.iter().map(|id| self.view_without_body(id)).collect::<Result<_>>()?;
 		Ok((items, total))
 	}
@@ -1336,6 +1598,40 @@ impl Store {
 			[recipient],
 			|r| r.get(0),
 		)?)
+	}
+
+	/// Open (unanswered, unannotated, in-scope) requests addressed to `recipient` created at or after
+	/// `created_since_ms` (when `Some`), returning the count plus the oldest request's creation time
+	/// and ID for stall detection.
+	pub fn stall_open_requests(&self, recipient: &str, allowed: Option<&[String]>, created_since_ms: Option<i64>) -> Result<StallOpen> {
+		let (scope_sql, mut scope_vals) = conv_in_sql("m.conversation", allowed, 3);
+		let mut vals = vec![
+			Value::Text(recipient.to_owned()),
+			match created_since_ms {
+				Some(t) => Value::Integer(t),
+				None => Value::Null,
+			},
+		];
+		vals.append(&mut scope_vals);
+		let base = format!(
+			"FROM messages m WHERE m.kind = 'request' AND m.recipient = ?1
+               AND (?2 IS NULL OR m.created_at_ms >= ?2){scope_sql}
+               AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.kind = 'final')
+               AND NOT EXISTS (SELECT 1 FROM work_annotations w WHERE w.message_id = m.id)"
+		);
+		let count: i64 = self.conn.query_row(&format!("SELECT count(*) {base}"), params_from_iter(vals.clone()), |r| r.get(0))?;
+		if count == 0 {
+			return Ok(StallOpen::default());
+		}
+		let oldest: Option<(String, i64)> = self
+			.conn
+			.query_row(
+				&format!("SELECT m.id, m.created_at_ms {base} ORDER BY m.created_at_ms ASC, m.seq ASC LIMIT 1"),
+				params_from_iter(vals),
+				|r| Ok((r.get(0)?, r.get(1)?)),
+			)
+			.optional()?;
+		Ok(StallOpen { count, oldest_created_at_ms: oldest.as_ref().map(|(_, ts)| *ts), oldest_id: oldest.map(|(id, _)| id) })
 	}
 
 	/// The last health state reported for `subject` (an opaque record written by `health_transition`).

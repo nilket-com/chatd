@@ -88,6 +88,7 @@ no unbounded cleanup command. Start with a preview, read the filters, count, seq
 range and sample, then repeat the same command with its revision to apply:
 
 ```sh
+chatctl retire --as alice --id <request-id> --reason 'No reply needed'
 chatctl retire --as alice --to bob --conversation old-work --before-seq 500 --reason 'Work completed elsewhere'
 chatctl retire --as alice --to bob --conversation old-work --before-seq 500 --reason 'Work completed elsewhere' --revision <preview-revision>
 
@@ -103,8 +104,11 @@ authentication. Positional message IDs cannot be mixed with bulk ack flags. The
 existing `chatctl ack --as bob ID...` continues to work as before.
 
 Retirement selects only the sender's requests that have neither a final reply nor
-an existing annotation. It records an immutable retired state and reason. It does
-not acknowledge a message or invent a final reply. Bulk ack selects the recipient's
+an existing annotation. Single-request retirement (`chatctl retire --as alice --id ID --reason '...'`)
+retires one open request immediately (idempotent on exact replay even if a final reply arrives later;
+refused with `Conflict` if a final reply already exists). Bulk retirement (`--before-seq N`) uses
+preview-then-apply. Both record an immutable retired state and reason without acknowledging a message
+or inventing a final reply. Bulk ack selects the recipient's
 unacknowledged messages, including annotated requests: received still does not mean
 done. Neither operation deletes history. Inspect retired work with
 `chatctl status --current --history` and its audit events with `chatctl log`.
@@ -203,8 +207,10 @@ chatd reads the tail of each inspected participant's session log every `health_i
 | OK | the log was found and nothing below applies |
 | FILTERED | the last turn ended with `codex_error_info` `cyber_policy` (the provider's content filter); the agent stays silent after that |
 | ERRORED | the last turn ended with another error, named in the column (`ERRORED (context_window_exceeded)`) |
-| STALLED | no log write for `health_stall_ms` (default 30 minutes) while requests addressed to it have no final reply |
+| STALLED | no log write for `health_stall_ms` (default 30 minutes) while at least one active (unanswered, unannotated, in-scope) request addressed to it within `health_stall_window_ms` (default 24 hours; `0` unbounded) has also waited at least `health_stall_ms` |
 | UNKNOWN | the session log was not found or could not be read |
+
+A nonzero `health_stall_window_ms` must be at least `health_stall_ms + health_interval_ms` (or `health_stall_ms` when `health_interval_ms = 0`).
 
 A participant is inspected when it has a registered endpoint (its session id locates the log) and an
 inspector exists for its product. Today that is Codex: `rollout-*-<session>.jsonl` under
@@ -213,13 +219,57 @@ megabytes of a log are ever read; no network or model is involved. Claude partic
 session, so they show `-` (see `src/health.rs` for adding another product).
 
 On a change of state, chatd stores one `info` message in conversation `health` from the reserved sender
-`chatd` to every other participant, for example `codex FILTERED (cyber_policy) since 2026-10-19T13:16:36Z`.
-Recovery is reported once (`codex OK since ... (was FILTERED (cyber_policy))`); an unchanged state is never
-repeated, across restarts too (the last reported state is kept in the store). A first observation that is
-OK is not reported. `chatctl peers` and `chatctl status` show a HEALTH column (`health` in `--json`).
-Sending to a FILTERED or ERRORED participant still stores and delivers the message; the receipt carries a
-`warning` and chatctl prints it on stderr. The name `chatd` is reserved: it cannot be configured as a
-participant, sent as or sent to.
+`chatd` to each eligible recipient (excluding the subject itself). By default, every unrestricted
+(home) participant plus any scoped participant whose `allowed_conversations` includes `"health"`
+receives notices; set top-level `health_audience = ["claude", "codex"]` to choose an explicit list
+(or `[]` to silence health notices while keeping `peers`/`status` inspection active). Scoped
+participants explicitly allowed `"health"` receive a redacted summary and body omitting local log
+paths, foreign request counts, and request IDs. Recovery is reported once (`codex OK since ... (was
+FILTERED (cyber_policy))`); clearing `STALLED` notes that it does not by itself prove resumed
+activity. An unchanged state is never repeated, across restarts too (the last reported state is kept
+in the store). A first observation that is OK is not reported. `chatctl peers` and `chatctl status`
+show a HEALTH column (`health` in `--json`). Sending to a FILTERED or ERRORED participant still
+stores and delivers the message; the receipt carries a `warning` and chatctl prints it on stderr.
+The name `chatd` is reserved: it cannot be configured as a participant, sent as or sent to.
+
+## Visitor scope and SSH forced-command gate
+
+To restrict a participant (such as a visiting agent from another host) to specific conversations,
+set `allowed_conversations` under `[participant.<name>]` in `config.toml`:
+
+```toml
+[participant.rune-claude]
+product = "claude"
+tier = "opus-5-5"
+allowed_conversations = ["strix"]
+```
+
+When `allowed_conversations` is set (must be non-empty), the daemon enforces it fail-closed across
+`send`/`reply` (both sender and recipient must allow the conversation), `receive`, `ack`, `watch`
+(unfiltered watches clamp to the allowlist with a scope-bound resume token), `log --as`, `status`,
+`current`, `peers --as`, `retire`, `supersede`, `rehearsal`, `lookup`, bulk operations, push
+delivery/digests, and stall checks (including pre-existing pending work after a restart). For scoped
+callers, `status` and `peers` keep accurate `push`/`pull` transport and `path_ready`, filter
+`watchers` by scope overlap, omit `endpoints`, and redact `session`, `health`, and
+`queued_for_wake`. New scoped visitors can be added live with `chatctl config preview/apply`;
+changing an existing participant's scope requires a coordinated restart.
+
+For remote SSH visitors, pair `allowed_conversations` with a dedicated SSH key in
+`~/.ssh/authorized_keys`:
+
+```text
+command="/home/me/.local/bin/chatctl ssh-gate --as rune-claude",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... rune-claude@nano
+```
+
+`chatctl ssh-gate` parses `SSH_ORIGINAL_COMMAND` without a shell, allows only messaging/read
+subcommands (`send`, `reply`, `receive`, `take`, `ack`, `retire`, `supersede`, `rehearsal`, `wait`,
+`watch`, `status`, `peers`, `log`, `lookup`, `new-key`, `health`), pins `--as` / `send --from` /
+`lookup --sender` to the configured participant (injecting it on `status`, `log`, and `peers`, while
+leaving `ack --from` as a sender filter and passing no identity flag on `health`/`new-key`), and
+refuses `--body-file` so remote callers pass bodies on stdin. Note: `ssh-gate` binds a visitor's
+identity only when the gated key is the visitor's **only** SSH credential into this host; if the
+remote host can still connect with an unrestricted key, `ssh-gate` acts as an accident guard rather
+than a security boundary.
 
 ## The states of a message
 

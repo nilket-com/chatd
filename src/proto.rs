@@ -156,6 +156,11 @@ pub enum Request {
 		id: String,
 		reason: String,
 	},
+	Retire {
+		as_: String,
+		id: String,
+		reason: String,
+	},
 	Send(SendReq),
 	Receive {
 		as_: String,
@@ -178,6 +183,13 @@ pub enum Request {
 		unanswered_after: Option<i64>,
 	},
 	Log {
+		conversation: Option<String>,
+		since_seq: Option<i64>,
+		limit: u32,
+	},
+	/// Participant-scoped log read; old daemons reject this fail-closed rather than ignoring `as_`.
+	LogScoped {
+		as_: String,
 		conversation: Option<String>,
 		since_seq: Option<i64>,
 		limit: u32,
@@ -447,6 +459,9 @@ pub struct ParticipantView {
 	/// yet. They go out in the digest of the next waking push.
 	#[serde(default)]
 	pub queued_for_wake: Option<i64>,
+	/// Optional conversation allowlist configured for this participant (`None` means unrestricted).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub allowed_conversations: Option<Vec<String>>,
 }
 
 /// What a participant's session log says, as seen by the daemon's health check.

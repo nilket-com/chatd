@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 const SAMPLE_SIZE: usize = 10;
 
-fn page(conn: &Connection, spec: &BulkSpec, after: i64) -> Result<Vec<BulkSample>> {
+fn page(conn: &Connection, spec: &BulkSpec, allowed: Option<&[String]>, after: i64) -> Result<Vec<BulkSample>> {
 	let (owner, peer, eligible, kind) = match &spec.action {
 		BulkAction::Retire { .. } => (
 			"sender",
@@ -20,14 +20,25 @@ fn page(conn: &Connection, spec: &BulkSpec, after: i64) -> Result<Vec<BulkSample
 			kind.map(|k| k.as_str()),
 		),
 	};
+	let (scope_sql, mut scope_vals) = conv_in_sql("m.conversation", allowed, 8);
+	let mut vals = vec![
+		Value::Text(spec.actor.clone()),
+		Value::Integer(spec.before_seq),
+		opt_text(spec.peer.as_deref()),
+		opt_text(spec.conversation.as_deref()),
+		opt_text(kind),
+		Value::Integer(after),
+		Value::Integer(MAX_PAGE as i64),
+	];
+	vals.append(&mut scope_vals);
 	let mut stmt = conn.prepare(&format!(
 		"SELECT m.id,m.seq,m.sender,m.recipient,m.conversation,m.summary FROM messages m
          WHERE m.{owner}=?1 AND m.seq<?2 AND (?3 IS NULL OR m.{peer}=?3)
          AND (?4 IS NULL OR m.conversation=?4) AND (?5 IS NULL OR m.kind=?5)
-         AND m.seq>?6 {eligible} ORDER BY m.seq LIMIT ?7"
+         AND m.seq>?6 {eligible}{scope_sql} ORDER BY m.seq LIMIT ?7"
 	))?;
 	Ok(stmt
-		.query_map(params![spec.actor, spec.before_seq, spec.peer, spec.conversation, kind, after, MAX_PAGE], |r| {
+		.query_map(params_from_iter(vals), |r| {
 			Ok(BulkSample {
 				id: r.get(0)?,
 				seq: r.get(1)?,
@@ -43,6 +54,10 @@ fn page(conn: &Connection, spec: &BulkSpec, after: i64) -> Result<Vec<BulkSample
 impl Store {
 	/// Hash and mutate within one transaction. Pages bound RAM, not atomicity: there is one commit.
 	pub fn bulk(&mut self, spec: &BulkSpec, revision: Option<&str>) -> Result<BulkResult> {
+		self.bulk_scoped(spec, revision, None)
+	}
+
+	pub fn bulk_scoped(&mut self, spec: &BulkSpec, revision: Option<&str>, allowed: Option<&[String]>) -> Result<BulkResult> {
 		self.require_participant(&spec.actor)?;
 		if spec.actor == SYSTEM_SENDER {
 			return Err(StoreError::new(ErrorCode::BadRequest, "reserved actor"));
@@ -50,10 +65,18 @@ impl Store {
 		if let Some(peer) = &spec.peer {
 			self.require_participant(peer)?;
 		}
-		if let Some(conversation) = &spec.conversation
-			&& !valid_token(conversation, MAX_CONVERSATION_LEN)
-		{
-			return Err(StoreError::new(ErrorCode::BadRequest, "invalid conversation filter"));
+		if let Some(conversation) = &spec.conversation {
+			if !valid_token(conversation, MAX_CONVERSATION_LEN) {
+				return Err(StoreError::new(ErrorCode::BadRequest, "invalid conversation filter"));
+			}
+			if let Some(list) = allowed
+				&& !list.iter().any(|c| c == conversation)
+			{
+				return Err(StoreError::new(
+					ErrorCode::BadRequest,
+					format!("conversation {conversation:?} is not allowed for participant {:?}", spec.actor),
+				));
+			}
 		}
 		if let BulkAction::Retire { reason } = &spec.action
 			&& (reason.trim().is_empty() || reason.len() > 1024)
@@ -73,7 +96,12 @@ impl Store {
 		let generation: String = tx.query_row("SELECT value FROM meta WHERE key='generation'", [], |r| r.get(0))?;
 		let mut hash = Sha256::new();
 		// JSON tuple fixes field order and escapes strings; length framing separates every ID.
-		let header = serde_json::to_vec(&("chatd-bulk-v1", store_id, generation, spec)).expect("serializable bulk selection");
+		let header = match allowed {
+			None => serde_json::to_vec(&("chatd-bulk-v1", store_id, generation, spec)).expect("serializable bulk selection"),
+			Some(list) => {
+				serde_json::to_vec(&("chatd-bulk-v1-scoped", store_id, generation, spec, list)).expect("serializable bulk selection")
+			}
+		};
 		hash.update((header.len() as u64).to_be_bytes());
 		hash.update(header);
 		let mut result = BulkResult {
@@ -87,7 +115,7 @@ impl Store {
 		};
 		let mut after = 0;
 		loop {
-			let rows = page(&tx, spec, after)?;
+			let rows = page(&tx, spec, allowed, after)?;
 			if rows.is_empty() {
 				break;
 			}
@@ -115,7 +143,7 @@ impl Store {
 			let now = now_ms();
 			after = 0;
 			loop {
-				let rows = page(&tx, spec, after)?;
+				let rows = page(&tx, spec, allowed, after)?;
 				if rows.is_empty() {
 					break;
 				}

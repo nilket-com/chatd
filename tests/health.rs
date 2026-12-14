@@ -29,18 +29,22 @@ struct Env {
 
 impl Env {
 	fn new(stall_ms: u64) -> Env {
+		Self::new_with_extra(stall_ms, "")
+	}
+
+	fn new_with_extra(stall_ms: u64, extra: &str) -> Env {
 		let dir = std::env::temp_dir().join(format!("chatd-health-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(dir.join("run")).unwrap();
 		std::fs::create_dir_all(dir.join("sessions/2026/10/19")).unwrap();
 		std::fs::write(
-            dir.join("config.toml"),
-            format!(
-                "heartbeat_ms = 300\nadapter_timeout_ms = 1500\npush_min_interval_ms = 0\npush_inflight_ms = 0\nsend_rate_per_min = 0\nsend_rate_per_hour = 0\nhealth_interval_ms = {INTERVAL_MS}\nhealth_stall_ms = {stall_ms}\ncodex_sessions_dir = \"{}\"\n",
-                dir.join("sessions").display()
-            ),
-        )
-        .unwrap();
+			dir.join("config.toml"),
+			format!(
+				"heartbeat_ms = 300\nadapter_timeout_ms = 1500\npush_min_interval_ms = 0\npush_inflight_ms = 0\nsend_rate_per_min = 0\nsend_rate_per_hour = 0\nhealth_interval_ms = {INTERVAL_MS}\nhealth_stall_ms = {stall_ms}\ncodex_sessions_dir = \"{}\"\n{extra}",
+				dir.join("sessions").display()
+			),
+		)
+		.unwrap();
 		Env { dir, daemon: None }
 	}
 
@@ -138,9 +142,14 @@ impl Env {
 		}
 	}
 
+	/// The daemon's notices in `who`'s inbox, oldest first.
+	fn notices_for(&self, who: &str) -> Vec<StatusLine> {
+		self.status(Some(who)).unacknowledged.into_iter().filter(|l| l.sender == "chatd").collect()
+	}
+
 	/// The daemon's notices in claude's inbox, oldest first.
 	fn notices(&self) -> Vec<StatusLine> {
-		self.status(Some("claude")).unacknowledged.into_iter().filter(|l| l.sender == "chatd").collect()
+		self.notices_for("claude")
 	}
 
 	fn codex(&self) -> ParticipantView {
@@ -237,7 +246,7 @@ fn a_filtered_turn_is_reported_once_recovery_once_and_not_again_after_a_restart(
 
 #[test]
 fn a_silent_log_with_unanswered_requests_is_stalled() {
-	let mut e = Env::new(60_000);
+	let mut e = Env::new(700);
 	e.append(OK_TURN);
 	set_mtime(&e.rollout(), Duration::from_secs(3600));
 	e.start();
@@ -248,8 +257,16 @@ fn a_silent_log_with_unanswered_requests_is_stalled() {
 
 	let Response::Stored(r) = e.send("claude", "codex", "k") else { panic!() };
 	assert_eq!(r.warning, None, "only FILTERED and ERRORED warn");
+	// Fresh request grace: an idle peer is not immediately declared STALLED right after a request arrives.
+	std::thread::sleep(Duration::from_millis(INTERVAL_MS * 2));
+	assert_eq!(e.codex_health(), Some(HealthState::Ok), "fresh request still in grace must not stall immediately");
+	assert!(e.notices().is_empty());
+
 	wait_for("the STALLED notice", || e.notices().len() == 1);
 	assert!(e.notices()[0].summary.starts_with("codex STALLED since "), "{}", e.notices()[0].summary);
+	let Response::Message(stalled_msg) = e.call(Request::Receive { as_: "claude".into(), id: e.notices()[0].id.clone() }) else { panic!() };
+	let stalled_body = stalled_msg.body.unwrap();
+	assert!(stalled_body.contains(&r.id), "home STALLED body names oldest open request: {stalled_body}");
 	several_checks();
 	assert_eq!(e.notices().len(), 1);
 
@@ -350,4 +367,131 @@ fn re_registering_clears_the_old_session_health_and_warning_immediately() {
 	);
 	let Response::Stored(receipt) = e.send("claude", "codex", "after-rebind") else { panic!() };
 	assert_eq!(receipt.warning, None, "the old session's filter warning must not leak to the fresh binding");
+}
+
+#[test]
+fn health_audience_default_excludes_scoped_visitors_opt_in_is_redacted_and_explicit_excludes_subject_or_empty() {
+	// 1. Default audience: home claude gets full notice, visitor (["strix"]) gets 0, monitor (["strix","health"]) gets redacted.
+	let extra = r#"
+participants = ["claude", "codex", "visitor", "monitor"]
+[participant.visitor]
+product = "claude"
+allowed_conversations = ["strix"]
+[participant.monitor]
+product = "claude"
+allowed_conversations = ["strix", "health"]
+"#;
+	let mut e = Env::new_with_extra(30 * 60_000, extra);
+	e.append(OK_TURN);
+	e.start();
+	e.register_codex();
+	wait_for("first OK", || e.codex_health() == Some(HealthState::Ok));
+
+	e.append(FILTERED_TURN);
+	wait_for("claude FILTERED notice", || e.notices_for("claude").len() == 1);
+	wait_for("monitor FILTERED notice", || e.notices_for("monitor").len() == 1);
+	several_checks();
+	assert!(e.notices_for("visitor").is_empty(), "scoped visitor without health gets no health notices");
+
+	// Check monitor's redacted summary and body omit local log path and detail.
+	let mon_n = &e.notices_for("monitor")[0];
+	assert!(!mon_n.summary.contains("cyber_policy"), "redacted summary omits detail: {}", mon_n.summary);
+	let Response::Message(mon_m) = e.call(Request::Receive { as_: "monitor".into(), id: mon_n.id.clone() }) else { panic!() };
+	let mon_body = mon_m.body.unwrap();
+	assert!(!mon_body.contains("log:") && !mon_body.contains("rollout-") && !mon_body.contains("open requests"), "{mon_body}");
+
+	// Recovery notice for monitor also redacts previous detail.
+	e.append(OK_TURN);
+	wait_for("monitor recovery", || e.notices_for("monitor").len() == 2);
+	let mon_rec = &e.notices_for("monitor")[1];
+	assert!(mon_rec.summary.ends_with("(was FILTERED)"), "redacted recovery omits previous detail: {}", mon_rec.summary);
+	assert!(!mon_rec.summary.contains("cyber_policy"), "{}", mon_rec.summary);
+
+	// 2. Explicit health_audience containing the subject still excludes the subject.
+	let extra_explicit = r#"
+participants = ["claude", "codex", "other"]
+health_audience = ["codex", "claude"]
+"#;
+	let mut e2 = Env::new_with_extra(30 * 60_000, extra_explicit);
+	e2.append(OK_TURN);
+	e2.start();
+	e2.register_codex();
+	wait_for("e2 first OK", || e2.codex_health() == Some(HealthState::Ok));
+	e2.append(FILTERED_TURN);
+	wait_for("e2 claude notice", || e2.notices_for("claude").len() == 1);
+	several_checks();
+	assert!(e2.notices_for("codex").is_empty(), "subject excluded even when listed in health_audience");
+	assert!(e2.notices_for("other").is_empty(), "non-audience home participant excluded");
+
+	// 3. Explicit health_audience = [] silences notices while keeping peers/status health active.
+	let mut e3 = Env::new_with_extra(30 * 60_000, "health_audience = []\n");
+	e3.append(OK_TURN);
+	e3.start();
+	e3.register_codex();
+	wait_for("e3 first OK", || e3.codex_health() == Some(HealthState::Ok));
+	e3.append(FILTERED_TURN);
+	wait_for("e3 FILTERED observed", || e3.codex_health() == Some(HealthState::Filtered));
+	several_checks();
+	assert!(e3.notices_for("claude").is_empty(), "empty health_audience stores 0 notices");
+}
+
+#[test]
+fn stall_excludes_annotated_requests_respects_grace_after_retiring_oldest_and_ages_out_honestly() {
+	// 1. Two open requests: retire oldest while newer is still in grace -> clears to OK, then stalls when newer ages past stall_ms.
+	let mut e = Env::new_with_extra(900, "health_stall_window_ms = 120000\n");
+	e.append(OK_TURN);
+	set_mtime(&e.rollout(), Duration::from_secs(3600));
+	e.start();
+	e.register_codex();
+	wait_for("first OK", || e.codex_health() == Some(HealthState::Ok));
+
+	// Annotated rehearsal & superseded requests never trigger STALLED.
+	let Response::Stored(reh) = e.send("claude", "codex", "reh") else { panic!() };
+	assert!(matches!(
+		e.call(Request::ClassifyRehearsal { as_: "claude".into(), id: reh.id.clone(), reason: "probe".into() }),
+		Response::Annotated { .. }
+	));
+	std::thread::sleep(Duration::from_millis(1200));
+	several_checks();
+	assert_eq!(e.codex_health(), Some(HealthState::Ok), "rehearsal request must not trigger STALLED");
+
+	// Send r1 and let it pass stall_ms -> STALLED.
+	let Response::Stored(r1) = e.send("claude", "codex", "r1") else { panic!() };
+	wait_for("STALLED on r1", || e.codex_health() == Some(HealthState::Stalled));
+	wait_for("first STALLED notice", || e.notices().len() == 1);
+
+	// Send r2 (fresh, still inside its 900ms grace) and immediately retire r1 via single-ID retire.
+	let Response::Stored(r2) = e.send("claude", "codex", "r2") else { panic!() };
+	assert!(matches!(
+		e.call(Request::Retire { as_: "claude".into(), id: r1.id.clone(), reason: "no reply needed".into() }),
+		Response::Annotated { .. }
+	));
+	wait_for("cleared to OK while r2 is in grace", || e.codex_health() == Some(HealthState::Ok));
+	wait_for("recovery notice after retiring r1", || e.notices().len() == 2);
+	let Response::Message(rec_msg) = e.call(Request::Receive { as_: "claude".into(), id: e.notices()[1].id.clone() }) else { panic!() };
+	assert!(
+		rec_msg.body.unwrap().contains("does not prove the session resumed activity"),
+		"clearing STALLED without a log write must not claim resumed activity"
+	);
+
+	// Once r2 ages past stall_ms without any log write, codex transitions back to STALLED naming r2.
+	wait_for("STALLED on r2", || e.codex_health() == Some(HealthState::Stalled));
+	wait_for("second STALLED notice", || e.notices().len() == 3);
+	let Response::Message(r2_msg) = e.call(Request::Receive { as_: "claude".into(), id: e.notices()[2].id.clone() }) else { panic!() };
+	assert!(r2_msg.body.unwrap().contains(&r2.id));
+
+	// 2. Age-out past health_stall_window_ms without any log write clears STALLED back to OK honestly.
+	let mut e2 = Env::new_with_extra(400, "health_stall_window_ms = 1300\n");
+	e2.append(OK_TURN);
+	set_mtime(&e2.rollout(), Duration::from_secs(3600));
+	e2.start();
+	e2.register_codex();
+	wait_for("e2 first OK", || e2.codex_health() == Some(HealthState::Ok));
+
+	let Response::Stored(_) = e2.send("claude", "codex", "ageout") else { panic!() };
+	wait_for("e2 STALLED before window expires", || e2.codex_health() == Some(HealthState::Stalled));
+	wait_for("e2 cleared to OK after window age-out", || e2.codex_health() == Some(HealthState::Ok));
+	wait_for("e2 age-out recovery notice", || e2.notices().len() == 2);
+	let Response::Message(age_rec) = e2.call(Request::Receive { as_: "claude".into(), id: e2.notices()[1].id.clone() }) else { panic!() };
+	assert!(age_rec.body.unwrap().contains("does not prove the session resumed activity"));
 }

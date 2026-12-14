@@ -1,6 +1,6 @@
 # Implementation plan 0018: Visitor conversation scope, health audience isolation, and stall accuracy
 
-Status: Accepted
+Status: Implemented
 
 Paired ADR: ../adr/0018_visitor_scope_health_audience_and_stall_accuracy.md.
 
@@ -119,3 +119,21 @@ Paired ADR: ../adr/0018_visitor_scope_health_audience_and_stall_accuracy.md.
    - `cargo clippy --locked --all-targets -- -D warnings`
    - `cargo test --locked`
    - `python3 -B ci/commit_subjects.py`
+
+## Results
+
+Implemented per-participant `allowed_conversations` with fail-closed enforcement across all daemon
+operations (including pre-existing pull/push/digest/stall work after restart, `Request::LogScoped`,
+`ActiveWatcher` set-intersection overlap/matching, and scoped `status`/`peers` redaction preserving
+push/pull transport and `path_ready`), `chatctl ssh-gate --as <PARTICIPANT>` (`src/gate.rs`),
+`health_audience` isolation with redacted scoped health summary/body, active open-request stall
+detection (`health_stall_window_ms`, `work_annotations` exclusion, fresh-request grace, honest `Ok`
+recovery text), single-request `chatctl retire --id` (`Request::Retire`), and `README.md` updates.
+
+Verification:
+- `cargo fmt --check`: PASS.
+- `cargo clippy --locked --all-targets -- -D warnings`: PASS.
+- `cargo test --locked`: PASS (76 lib, 10 `chatctl` unit, 118 `broker`, 12 `bulk`, 2 `commit_history`,
+  6 `current`, 5 `formatting`, 34 `graphs`, 8 `health`, 4 `visitor_scope`; 275 passed, 0 failed).
+- `python3 -B ci/commit_subjects.py`: PASS.
+

@@ -35,7 +35,10 @@ pub fn run(shared: Arc<Shared>) {
 		// moves the counter past this value, so the wait at the bottom returns at once instead of
 		// sleeping through a message the snapshot could not include.
 		let head = shared.hub.head();
-		let due = match shared.store.lock().map(|s| s.due_deliveries(now_ms(), &|name| shared.config().wake_kinds(name))) {
+		let due = match shared.store.lock().map(|s| {
+			let config = shared.config();
+			s.due_deliveries_scoped(now_ms(), &|name| config.wake_kinds(name), &|name| config.allowed_conversations(name))
+		}) {
 			Ok(Ok(d)) => d,
 			Ok(Err(e)) => {
 				journal::log(journal::PRIORITY_ERR, &format!("adapter could not read due deliveries: {e}"), &[]);
@@ -100,7 +103,10 @@ fn completed_turn_start(shared: &Arc<Shared>, name: &str, session: &str) -> Opti
 }
 
 fn deliver(shared: &Arc<Shared>, d: &Delivery) {
-	let attempt = match shared.store.lock().map(|mut s| s.begin_attempt(d)) {
+	let attempt = match shared.store.lock().map(|mut s| {
+		let allowed = shared.config().allowed_conversations(&d.endpoint.name);
+		s.begin_attempt_scoped(d, allowed.as_deref())
+	}) {
 		Ok(Ok(Some(a))) => a,
 		Ok(Ok(None)) => return, // acknowledged, rebound or already attempted since selection
 		Ok(Err(e)) => {
@@ -124,7 +130,8 @@ fn deliver(shared: &Arc<Shared>, d: &Delivery) {
 		.map(|s| {
 			let config = shared.config();
 			let kinds = if config.push_coalesce { Vec::new() } else { config.wake_kinds(&d.endpoint.name) };
-			s.queued_for_wake(&d.endpoint.name, &kinds, Some(&d.message.id), text::DIGEST_MAX_ITEMS as u32)
+			let allowed = config.allowed_conversations(&d.endpoint.name);
+			s.queued_for_wake_scoped(&d.endpoint.name, &kinds, Some(&d.message.id), text::DIGEST_MAX_ITEMS as u32, allowed.as_deref())
 		}) {
 		Ok(Ok(q)) => q,
 		Ok(Err(e)) => {

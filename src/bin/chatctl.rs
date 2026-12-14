@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use clap::{Parser, Subcommand};
 use chatd::client::{Client, ClientError};
 use chatd::proto::{BindMode, BulkAction, BulkSpec, ErrorCode, EventView, HealthState, Kind, MessageView, Request, Response, SendReq};
 use chatd::store::now_ms;
-use chatd::{journal, paths, pending, text};
+use chatd::{gate, journal, paths, pending, text};
 
 const EXIT_UNAVAILABLE: u8 = 3;
 const EXIT_NOT_FOUND: u8 = 4;
@@ -115,19 +116,22 @@ enum Cmd {
 		#[arg(long, requires = "before_seq")]
 		revision: Option<String>,
 	},
-	/// Preview retirement of the sender's old unanswered requests; --revision applies that exact set.
+	/// Retire one sender-owned unanswered request (`--id`), or preview/apply bulk retirement (`--before-seq`).
 	Retire {
 		#[arg(long = "as", env = "CHATD_AS")]
 		who: String,
-		#[arg(long)]
-		before_seq: i64,
-		#[arg(long)]
+		/// Single request ID to retire immediately (mutually exclusive with bulk `--before-seq`).
+		#[arg(long, required_unless_present = "before_seq", conflicts_with_all = ["before_seq", "to", "conversation", "revision"])]
+		id: Option<String>,
+		#[arg(long, required_unless_present = "id")]
+		before_seq: Option<i64>,
+		#[arg(long, requires = "before_seq")]
 		to: Option<String>,
-		#[arg(long)]
+		#[arg(long, requires = "before_seq")]
 		conversation: Option<String>,
 		#[arg(long)]
 		reason: String,
-		#[arg(long)]
+		#[arg(long, requires = "before_seq")]
 		revision: Option<String>,
 	},
 	/// Wait for a message; use --full --take --wake-on request,final for a context batch.
@@ -234,9 +238,14 @@ enum Cmd {
 		unanswered_after: Option<i64>,
 	},
 	/// The directory: each participant's product and tier, how it is reached, and whether a delivery path is in place.
-	Peers,
+	Peers {
+		#[arg(long = "as")]
+		who: Option<String>,
+	},
 	/// The durable event log.
 	Log {
+		#[arg(long = "as")]
+		who: Option<String>,
 		#[arg(long)]
 		conversation: Option<String>,
 		#[arg(long)]
@@ -271,6 +280,11 @@ enum Cmd {
 	},
 	/// Daemon health.
 	Health,
+	/// Forced-command gate for SSH visitor keys (`authorized_keys` `command="chatctl ssh-gate --as <P>"`).
+	SshGate {
+		#[arg(long = "as")]
+		who: String,
+	},
 	/// The daemon's journal, one colour per sender (claude orange, codex electric blue).
 	Journal {
 		#[arg(short, long)]
@@ -334,6 +348,8 @@ fn connect(timeout: Option<Duration>) -> Result<Client, ExitCode> {
 fn call(req: Request) -> Result<Response, ExitCode> {
 	let mut c = connect(Some(Duration::from_secs(60)))?;
 	let guarded_registration = matches!(req, Request::EndpointBind { .. });
+	let scoped_log = matches!(req, Request::LogScoped { .. });
+	let single_retire = matches!(req, Request::Retire { .. });
 	match c.call(req) {
 		Ok(Response::Error { code, message }) => {
 			if guarded_registration
@@ -341,6 +357,20 @@ fn call(req: Request) -> Result<Response, ExitCode> {
 				&& message.starts_with("unreadable frame: unknown variant `endpoint_bind`, expected ")
 			{
 				eprintln!("chatctl: chatd predates guarded registration; restart chatd on the new binary");
+				return Err(ExitCode::from(EXIT_REFUSED));
+			}
+			if scoped_log
+				&& code == ErrorCode::BadRequest
+				&& message.starts_with("unreadable frame: unknown variant `log_scoped`, expected ")
+			{
+				eprintln!("chatctl: chatd predates scoped log reads; restart chatd on the new binary");
+				return Err(ExitCode::from(EXIT_REFUSED));
+			}
+			if single_retire
+				&& code == ErrorCode::BadRequest
+				&& message.starts_with("unreadable frame: unknown variant `retire`, expected ")
+			{
+				eprintln!("chatctl: chatd predates single-request retirement; restart chatd on the new binary");
 				return Err(ExitCode::from(EXIT_REFUSED));
 			}
 			eprintln!("chatctl: {code:?}: {message}");
@@ -893,7 +923,7 @@ fn wait(
 				Ok(Response::Error { code, message }) => {
 					eprintln!("chatctl: {code:?}: {message}");
 					return ExitCode::from(match code {
-						ErrorCode::UnknownParticipant => EXIT_REFUSED,
+						ErrorCode::UnknownParticipant | ErrorCode::BadRequest => EXIT_REFUSED,
 						ErrorCode::Conflict if exclusive => EXIT_WATCHED,
 						_ => EXIT_UNAVAILABLE,
 					});
@@ -1098,7 +1128,17 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 			};
 			eprintln!("chatctl: acknowledged {} (already {})", acknowledged.len(), already.len());
 		}
-		Cmd::Retire { who, before_seq, to, conversation, reason, revision } => {
+		Cmd::Retire { who, id, before_seq, to, conversation, reason, revision } => {
+			if let Some(id) = id {
+				let r = call(Request::Retire { as_: who, id, reason })?;
+				if json {
+					print_json(&r);
+				} else {
+					println!("request retired (history retained)");
+				}
+				return Ok(());
+			}
+			let before_seq = before_seq.expect("clap requires --id or --before-seq");
 			return bulk_command(
 				BulkSpec { actor: who, before_seq, peer: to, conversation, action: BulkAction::Retire { reason } },
 				revision,
@@ -1310,19 +1350,17 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 					println!("push wake policy:");
 					for p in pushed {
 						let kinds: Vec<&str> = p.wake_kinds.iter().flatten().map(|k| k.as_str()).collect();
-						println!(
-							"  {:<12} wakes on {}  queued for next wake: {}",
-							p.name,
-							kinds.join(","),
-							p.queued_for_wake.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
-						);
+						match p.queued_for_wake {
+							Some(n) => println!("  {:<12} wakes on {}  queued for next wake: {n}", p.name, kinds.join(",")),
+							None => println!("  {:<12} wakes on {}", p.name, kinds.join(",")),
+						}
 					}
 				}
 			}
 		}
-		Cmd::Peers => {
+		Cmd::Peers { who } => {
 			let Response::Status(s) =
-				call(Request::Status { as_: None, conversation: None, limit: 1, unacknowledged_after: None, unanswered_after: None })?
+				call(Request::Status { as_: who, conversation: None, limit: 1, unacknowledged_after: None, unanswered_after: None })?
 			else {
 				return Err(ExitCode::FAILURE);
 			};
@@ -1339,7 +1377,7 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				"PARTICIPANT", "PRODUCT", "TIER", "TRANSPORT", "PATH", "WATCHING", "HEALTH"
 			);
 			for p in &participants {
-				let note = match (&p.expected_transport, p.path_ready) {
+				let mut note = match (&p.expected_transport, p.path_ready) {
 					(Some(e), _) if *e != p.transport => format!(
 						"{} normally uses {e}; no {}",
 						p.product.as_deref().unwrap_or("?"),
@@ -1348,6 +1386,15 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 					(_, false) if p.transport == "pull" => "no watcher attached".to_string(),
 					_ => String::new(),
 				};
+				if let Some(convs) = &p.allowed_conversations {
+					let scope = format!("scope: {}", convs.join(","));
+					if note.is_empty() {
+						note = scope;
+					} else {
+						note.push_str("; ");
+						note.push_str(&scope);
+					}
+				}
 				println!(
 					"{:<12} {:<8} {:<10} {:<9} {:<5} {:<9} {:<28} {}",
 					p.name,
@@ -1361,8 +1408,12 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 				);
 			}
 		}
-		Cmd::Log { conversation, since, limit } => {
-			let Response::Log { events } = call(Request::Log { conversation, since_seq: since, limit })? else {
+		Cmd::Log { who, conversation, since, limit } => {
+			let req = match who {
+				Some(as_) => Request::LogScoped { as_, conversation, since_seq: since, limit },
+				None => Request::Log { conversation, since_seq: since, limit },
+			};
+			let Response::Log { events } = call(req)? else {
 				return Err(ExitCode::FAILURE);
 			};
 			if json {
@@ -1447,6 +1498,29 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
 		Cmd::Health => {
 			let r = call(Request::Health)?;
 			print_json(&r);
+		}
+		Cmd::SshGate { who } => {
+			let orig = match std::env::var("SSH_ORIGINAL_COMMAND") {
+				Ok(v) if !v.trim().is_empty() => v,
+				_ => {
+					eprintln!("chatctl ssh-gate: SSH_ORIGINAL_COMMAND is required (interactive login is refused)");
+					return Err(ExitCode::from(EXIT_REFUSED));
+				}
+			};
+			let args = match gate::validate_and_rewrite(&who, &orig) {
+				Ok(a) => a,
+				Err(e) => {
+					eprintln!("chatctl ssh-gate: {e}");
+					return Err(ExitCode::from(EXIT_REFUSED));
+				}
+			};
+			let exe = std::env::current_exe().map_err(|e| {
+				eprintln!("chatctl ssh-gate: cannot locate chatctl binary: {e}");
+				ExitCode::FAILURE
+			})?;
+			let err = Command::new(exe).args(args).env("CHATD_AS", &who).env_remove("SSH_ORIGINAL_COMMAND").exec();
+			eprintln!("chatctl ssh-gate: exec failed: {err}");
+			return Err(ExitCode::FAILURE);
 		}
 		Cmd::Journal { follow, lines, no_color, stdin, unit } => {
 			return match journal_view(follow, lines, no_color, stdin, &unit) {

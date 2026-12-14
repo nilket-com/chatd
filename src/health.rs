@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::journal;
 use crate::proto::{HealthState, HealthView};
 use crate::server::{Config, Shared};
-use crate::store::{SYSTEM_SENDER, now_ms};
+use crate::store::{SYSTEM_SENDER, StallOpen, now_ms};
 
 /// The error name that marks a turn blocked by the provider's content filter.
 pub const FILTER_ERROR: &str = "cyber_policy";
@@ -295,19 +295,28 @@ pub fn observe(inspector: &dyn Inspector, session: &str) -> Observation {
 	}
 }
 
-/// The health an observation means. `unanswered` counts requests addressed to the participant without
-/// a final reply; `prev` keeps the `since` of an unchanged OK or UNKNOWN state.
-pub fn classify(obs: &Observation, unanswered: i64, now: i64, stall_ms: u64, prev: Option<&HealthView>) -> HealthView {
+/// The health an observation means. `open` describes unannotated, in-scope unanswered requests
+/// within the stall lookback window; `prev` keeps the `since` of an unchanged OK or UNKNOWN state.
+pub fn classify(obs: &Observation, open: &StallOpen, now: i64, stall_ms: u64, prev: Option<&HealthView>) -> HealthView {
+	let stall_i64 = i64::try_from(stall_ms).unwrap_or(i64::MAX);
 	let (state, detail, since, log, modified) = match obs {
 		Observation::Missing => (HealthState::Unknown, None, None, None, None),
 		Observation::Unreadable { log, error } => (HealthState::Unknown, Some(format!("unreadable: {error}")), None, Some(log), None),
 		Observation::Found { log, modified_ms, last_turn } => {
+			let idle_elapsed = now.checked_sub(*modified_ms).is_some_and(|d| d >= stall_i64);
+			let oldest_waited = open
+				.oldest_created_at_ms
+				.filter(|_| open.count > 0)
+				.filter(|&created| now.checked_sub(created).is_some_and(|d| d >= stall_i64));
 			let (state, detail, since) = match last_turn {
 				LastTurn::Failed { error, at_ms } => {
 					let state = if error == FILTER_ERROR { HealthState::Filtered } else { HealthState::Errored };
 					(state, Some(error.clone()), Some(at_ms.unwrap_or(*modified_ms)))
 				}
-				_ if unanswered > 0 && now - modified_ms >= stall_ms as i64 => (HealthState::Stalled, None, Some(*modified_ms)),
+				_ if idle_elapsed && oldest_waited.is_some() => {
+					let since = (*modified_ms).max(oldest_waited.unwrap());
+					(HealthState::Stalled, None, Some(since))
+				}
 				_ => (HealthState::Ok, None, None),
 			};
 			(state, detail, since, Some(log), Some(*modified_ms))
@@ -343,7 +352,7 @@ pub fn should_report(prev: Option<&Record>, now: &Record) -> bool {
 	}
 }
 
-/// The one-line summary of a reported change.
+/// The one-line summary of a reported change for unrestricted (home) recipients.
 pub fn summary(name: &str, view: &HealthView, prev: Option<&Record>) -> String {
 	let since = format_utc(view.since_ms);
 	match (view.state, prev) {
@@ -355,6 +364,16 @@ pub fn summary(name: &str, view: &HealthView, prev: Option<&Record>) -> String {
 	}
 }
 
+/// Redacted one-line summary for scoped recipients allowed `"health"`: uses state labels only,
+/// never interpolating current or previous `detail` (which can carry local paths or error text).
+pub fn scoped_summary(name: &str, view: &HealthView, prev: Option<&Record>) -> String {
+	let since = format_utc(view.since_ms);
+	match (view.state, prev) {
+		(HealthState::Ok, Some(p)) => format!("{name} OK since {since} (was {})", p.state.label()),
+		_ => format!("{name} {} since {since}", view.state.label()),
+	}
+}
+
 fn label(r: &Record) -> String {
 	match &r.detail {
 		Some(d) => format!("{} ({d})", r.state.label()),
@@ -362,18 +381,46 @@ fn label(r: &Record) -> String {
 	}
 }
 
-fn body(name: &str, view: &HealthView, prev: Option<&Record>, unanswered: i64, config: &Config) -> String {
+fn state_description(state: HealthState) -> &'static str {
+	match state {
+		HealthState::Filtered => {
+			"Its last turn was blocked by the provider's content filter. It stays silent until a new turn succeeds; requests sent to it now will likely go unanswered."
+		}
+		HealthState::Errored => "Its last turn ended with an error. It may stay silent until a new turn starts.",
+		HealthState::Stalled => {
+			"Its session log has not been written for the stall threshold while active open requests addressed to it have waited past the threshold."
+		}
+		HealthState::Unknown => "Its session log was not found (or could not be read), so its health cannot be checked.",
+		HealthState::Ok => {
+			"Its session log shows no failed turn and no active open request meets the stall condition (clearing STALLED alone does not prove the session resumed activity)."
+		}
+	}
+}
+
+fn format_window(window_ms: u64) -> String {
+	if window_ms == 0 {
+		"unbounded".into()
+	} else {
+		let secs = window_ms / 1000;
+		if secs.is_multiple_of(3600) { format!("{}h", secs / 3600) } else { format!("{secs}s") }
+	}
+}
+
+fn format_age(ms: i64) -> String {
+	let s = ms.max(0) / 1000;
+	if s < 60 {
+		format!("{s}s")
+	} else if s < 3600 {
+		format!("{}m{}s", s / 60, s % 60)
+	} else {
+		format!("{}h{}m", s / 3600, s % 3600 / 60)
+	}
+}
+
+fn body(name: &str, view: &HealthView, prev: Option<&Record>, open: &StallOpen, config: &Config) -> String {
 	let mut b = summary(name, view, prev);
 	b.push_str("\n\n");
-	b.push_str(match view.state {
-        HealthState::Filtered => {
-            "Its last turn was blocked by the provider's content filter. It stays silent until a new turn succeeds; requests sent to it now will likely go unanswered."
-        }
-        HealthState::Errored => "Its last turn ended with an error. It may stay silent until a new turn starts.",
-        HealthState::Stalled => "Its session log has not been written for the stall threshold while requests addressed to it are unanswered.",
-        HealthState::Unknown => "Its session log was not found (or could not be read), so its health cannot be checked.",
-        HealthState::Ok => "Its session log shows no failed turn.",
-    });
+	b.push_str(state_description(view.state));
 	b.push('\n');
 	if let Some(log) = &view.log {
 		b.push_str(&format!("log: {log}\n"));
@@ -381,7 +428,34 @@ fn body(name: &str, view: &HealthView, prev: Option<&Record>, unanswered: i64, c
 	if let Some(m) = view.log_modified_ms {
 		b.push_str(&format!("last log write: {}\n", format_utc(m)));
 	}
-	b.push_str(&format!("unanswered requests addressed to {name}: {unanswered}\n"));
+	b.push_str(&format!(
+		"open requests addressed to {name} (window {}, unannotated): {}\n",
+		format_window(config.health_stall_window_ms),
+		open.count
+	));
+	if let (Some(id), Some(created)) = (&open.oldest_id, open.oldest_created_at_ms) {
+		let age = view.checked_at_ms.saturating_sub(created);
+		b.push_str(&format!("oldest open request: {id} ({} ago)\n", format_age(age)));
+	}
+	b.push_str(&format!(
+		"checked every {}s; stall threshold {}s; lookback window {}. Reported once per change by chatd.\n",
+		config.health_interval_ms / 1000,
+		config.health_stall_ms / 1000,
+		format_window(config.health_stall_window_ms)
+	));
+	b
+}
+
+/// Redacted health notice body for scoped recipients explicitly allowed `"health"`: omits local
+/// log paths, foreign open-request counts, and request IDs.
+fn scoped_body(name: &str, view: &HealthView, prev: Option<&Record>, config: &Config) -> String {
+	let mut b = scoped_summary(name, view, prev);
+	b.push_str("\n\n");
+	b.push_str(state_description(view.state));
+	b.push('\n');
+	if let Some(m) = view.log_modified_ms {
+		b.push_str(&format!("last log write: {}\n", format_utc(m)));
+	}
 	b.push_str(&format!(
 		"checked every {}s; stall threshold {}s. Reported once per change by chatd.\n",
 		config.health_interval_ms / 1000,
@@ -409,13 +483,19 @@ pub fn check(shared: &Arc<Shared>, now: i64) {
 		let config = shared.config();
 		let names = config.participant_names();
 		let endpoints = s.endpoints()?;
-		let mut unanswered = BTreeMap::new();
+		let created_since_ms = if config.health_stall_window_ms > 0 {
+			i64::try_from(config.health_stall_window_ms).ok().and_then(|w| now.checked_sub(w))
+		} else {
+			None
+		};
+		let mut open = BTreeMap::new();
 		for n in &names {
-			unanswered.insert(n.clone(), s.unanswered_to(n)?);
+			let allowed = config.allowed_conversations(n);
+			open.insert(n.clone(), s.stall_open_requests(n, allowed.as_deref(), created_since_ms)?);
 		}
-		Ok((config, names, endpoints, unanswered))
+		Ok((config, names, endpoints, open))
 	});
-	let (config, names, endpoints, unanswered) = match read {
+	let (config, names, endpoints, open) = match read {
 		Ok(Ok(x)) => x,
 		Ok(Err(e)) => {
 			journal::log(journal::PRIORITY_ERR, &format!("health check could not read the store: {e}"), &[]);
@@ -439,8 +519,8 @@ pub fn check(shared: &Arc<Shared>, now: i64) {
 		// File reads happen with no lock held.
 		let obs = observe(inspector.as_ref(), &session);
 		let prev = shared.health.lock().ok().and_then(|h| h.get(name).cloned());
-		let waiting = unanswered.get(name).copied().unwrap_or(0);
-		let view = classify(&obs, waiting, now, config.health_stall_ms, prev.as_ref());
+		let waiting = open.get(name).cloned().unwrap_or_default();
+		let view = classify(&obs, &waiting, now, config.health_stall_ms, prev.as_ref());
 		// The endpoint may have been unregistered or rebound while the log was read. Checked and recorded
 		// under the store lock, which unregistering holds while it clears the entry, so a stale
 		// observation is never put back.
@@ -457,14 +537,14 @@ pub fn check(shared: &Arc<Shared>, now: i64) {
 			bound
 		};
 		if current {
-			report(shared, name, &view, waiting);
+			report(shared, name, &view, &waiting);
 		}
 	}
 }
 
-/// Stores the change (and its notices to every other participant) when the state differs from the
+/// Stores the change (and its notices to eligible recipients) when the state differs from the
 /// last reported one.
-fn report(shared: &Arc<Shared>, name: &str, view: &HealthView, unanswered: i64) {
+fn report(shared: &Arc<Shared>, name: &str, view: &HealthView, open: &StallOpen) {
 	let now = Record { state: view.state, detail: view.detail.clone() };
 	let Ok(mut store) = shared.store.lock() else { return };
 	let prev = match store.health_record(name) {
@@ -477,13 +557,27 @@ fn report(shared: &Arc<Shared>, name: &str, view: &HealthView, unanswered: i64) 
 	if prev.as_ref() == Some(&now) {
 		return;
 	}
+	let config = shared.config();
 	let notices: Vec<(String, String, String)> = if should_report(prev.as_ref(), &now) {
-		let summary = summary(name, view, prev.as_ref());
-		let body = body(name, view, prev.as_ref(), unanswered, &shared.config());
-		shared.config().participant_names().into_iter().filter(|p| p != name).map(|p| (p, summary.clone(), body.clone())).collect()
+		let full_sum = summary(name, view, prev.as_ref());
+		let full_body = body(name, view, prev.as_ref(), open, &config);
+		let red_sum = scoped_summary(name, view, prev.as_ref());
+		let red_body = scoped_body(name, view, prev.as_ref(), &config);
+		config
+			.health_recipients(name)
+			.into_iter()
+			.map(|p| {
+				if config.allowed_conversations(&p).is_none() {
+					(p, full_sum.clone(), full_body.clone())
+				} else {
+					(p, red_sum.clone(), red_body.clone())
+				}
+			})
+			.collect()
 	} else {
 		Vec::new()
 	};
+	let journal_summary = if should_report(prev.as_ref(), &now) { Some(summary(name, view, prev.as_ref())) } else { None };
 	let record = serde_json::to_string(&now).unwrap_or_default();
 	match store.health_transition(name, &record, &notices) {
 		Ok(receipts) => {
@@ -492,7 +586,7 @@ fn report(shared: &Arc<Shared>, name: &str, view: &HealthView, unanswered: i64) 
 			if let Some(h) = head {
 				shared.hub.committed(h);
 			}
-			if let Some((_, summary, _)) = notices.first() {
+			if let Some(summary) = journal_summary {
 				let prio = if view.state == HealthState::Ok { journal::PRIORITY_NOTICE } else { journal::PRIORITY_WARNING };
 				journal::log(prio, &format!("health: {summary}"), &[("SENDER", SYSTEM_SENDER), ("EVENT", "health")]);
 				for (r, (to, _, _)) in receipts.iter().zip(&notices) {
@@ -663,7 +757,8 @@ mod tests {
 		let codex = CodexInspector { sessions: fixture("no-such-sessions-dir") };
 		assert_eq!(codex.locate("01a1543d-04ce-7070-a653-6d2fa85feaa9"), None);
 		assert_eq!(observe(&codex, "x"), Observation::Missing);
-		let h = classify(&Observation::Missing, 3, 1000, 10, None);
+		let open = StallOpen { count: 3, oldest_created_at_ms: Some(0), oldest_id: Some("r1".into()) };
+		let h = classify(&Observation::Missing, &open, 1000, 10, None);
 		assert_eq!((h.state, h.since_ms), (HealthState::Unknown, 1000));
 	}
 
@@ -714,19 +809,34 @@ mod tests {
 	fn states_are_derived_in_order_filter_error_stall_ok() {
 		let minute = 60_000;
 		let now = 100 * minute;
+		let empty = StallOpen::default();
+		let old_open = StallOpen { count: 1, oldest_created_at_ms: Some(now - 40 * minute), oldest_id: Some("req-old".into()) };
+		let fresh_open = StallOpen { count: 1, oldest_created_at_ms: Some(now - 5 * minute), oldest_id: Some("req-fresh".into()) };
 		let filtered = found(now, LastTurn::Failed { error: "cyber_policy".into(), at_ms: Some(5) });
-		let h = classify(&filtered, 0, now, 30 * minute as u64, None);
+		let h = classify(&filtered, &empty, now, 30 * minute as u64, None);
 		assert_eq!((h.state, h.detail.as_deref(), h.since_ms), (HealthState::Filtered, Some("cyber_policy"), 5));
 		let errored = found(0, LastTurn::Failed { error: "other".into(), at_ms: None });
-		assert_eq!(classify(&errored, 9, now, 1, None).state, HealthState::Errored, "an error wins over a stall");
+		assert_eq!(classify(&errored, &old_open, now, 1, None).state, HealthState::Errored, "an error wins over a stall");
 		let quiet = found(now - 31 * minute, LastTurn::Completed { at_ms: None });
-		let stalled = classify(&quiet, 1, now, 30 * minute as u64, None);
+		let stalled = classify(&quiet, &old_open, now, 30 * minute as u64, None);
 		assert_eq!((stalled.state, stalled.since_ms), (HealthState::Stalled, now - 31 * minute));
-		assert_eq!(classify(&quiet, 0, now, 30 * minute as u64, None).state, HealthState::Ok, "quiet with nothing to answer is fine");
+		let very_quiet = found(now - 90 * minute, LastTurn::Completed { at_ms: None });
+		let stalled_since_req = classify(&very_quiet, &old_open, now, 30 * minute as u64, None);
+		assert_eq!(
+			(stalled_since_req.state, stalled_since_req.since_ms),
+			(HealthState::Stalled, now - 40 * minute),
+			"since_ms is max(modified_ms, oldest_created_at_ms)"
+		);
+		assert_eq!(
+			classify(&very_quiet, &fresh_open, now, 30 * minute as u64, None).state,
+			HealthState::Ok,
+			"a fresh request still in grace does not stall an idle peer"
+		);
+		assert_eq!(classify(&quiet, &empty, now, 30 * minute as u64, None).state, HealthState::Ok, "quiet with nothing to answer is fine");
 		let recent = found(now - 29 * minute, LastTurn::NotSeen);
-		let ok = classify(&recent, 4, now, 30 * minute as u64, None);
+		let ok = classify(&recent, &old_open, now, 30 * minute as u64, None);
 		assert_eq!((ok.state, ok.since_ms), (HealthState::Ok, now));
-		let later = classify(&recent, 4, now + 5, 30 * minute as u64, Some(&ok));
+		let later = classify(&recent, &old_open, now + 5, 30 * minute as u64, Some(&ok));
 		assert_eq!(later.since_ms, now, "an unchanged state keeps its start");
 	}
 
@@ -740,6 +850,60 @@ mod tests {
 		assert!(!should_report(Some(&f), &f.clone()));
 		assert!(should_report(Some(&f), &r(HealthState::Errored, Some("other"))));
 		assert!(should_report(Some(&f), &r(HealthState::Ok, None)), "recovery is reported");
+	}
+
+	#[test]
+	fn scoped_summary_and_body_omit_paths_details_and_foreign_request_ids() {
+		let cfg = Config::default();
+		let open = StallOpen { count: 2, oldest_created_at_ms: Some(1_000), oldest_id: Some("01a2-secret-req-id".into()) };
+		let unreadable = HealthView {
+			state: HealthState::Unknown,
+			detail: Some("unreadable: /home/me/.codex/sessions/secret.jsonl".into()),
+			since_ms: 5_000,
+			checked_at_ms: 10_000,
+			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log_modified_ms: Some(4_000),
+		};
+		let prev_unreadable = Record { state: HealthState::Unknown, detail: unreadable.detail.clone() };
+		let ok = HealthView {
+			state: HealthState::Ok,
+			detail: None,
+			since_ms: 20_000,
+			checked_at_ms: 20_000,
+			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log_modified_ms: Some(4_000),
+		};
+		let rs = scoped_summary("codex", &unreadable, None);
+		assert_eq!(rs, "codex UNKNOWN since 1970-01-01T00:00:05Z");
+		assert!(!rs.contains("secret.jsonl") && !rs.contains("unreadable"));
+		let rec = scoped_summary("codex", &ok, Some(&prev_unreadable));
+		assert_eq!(rec, "codex OK since 1970-01-01T00:00:20Z (was UNKNOWN)");
+		assert!(!rec.contains("secret.jsonl") && !rec.contains("unreadable"));
+		let rb = scoped_body("codex", &unreadable, None, &cfg);
+		assert!(!rb.contains("secret.jsonl") && !rb.contains("01a2-secret-req-id") && !rb.contains("open requests"));
+
+		let stalled = HealthView {
+			state: HealthState::Stalled,
+			detail: None,
+			since_ms: 5_000,
+			checked_at_ms: 10_000,
+			log: Some("/home/me/.codex/sessions/secret.jsonl".into()),
+			log_modified_ms: Some(4_000),
+		};
+		let hb = body("codex", &stalled, None, &open, &cfg);
+		assert!(hb.contains("log: /home/me/.codex/sessions/secret.jsonl"), "{hb}");
+		assert!(hb.contains("open requests addressed to codex (window 24h, unannotated): 2"), "{hb}");
+		assert!(hb.contains("oldest open request: 01a2-secret-req-id"), "{hb}");
+		let sb = scoped_body("codex", &stalled, None, &cfg);
+		assert!(
+			!sb.contains("secret.jsonl")
+				&& !sb.contains("01a2-secret-req-id")
+				&& !sb.contains("open requests addressed to codex")
+				&& !sb.contains("oldest open request"),
+			"{sb}"
+		);
+		let ok_body = body("codex", &ok, Some(&Record { state: HealthState::Stalled, detail: None }), &StallOpen::default(), &cfg);
+		assert!(ok_body.contains("does not prove the session resumed activity"), "{ok_body}");
 	}
 
 	#[test]
